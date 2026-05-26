@@ -9,16 +9,19 @@ export default async function getaccess_fixes(reportpath){
     console.log(report.length)
     const parsedReport = JSON.parse(report);
 
-    const compactReport = parsedReport.violations.map((v) => ({
-        issue: v.help,
-        impact: v.impact,
-        description: v.description,
-        helpUrl: v.helpUrl,
-        affectedNodes: v.nodes.slice(0, 5).map((n) => ({
-            target: n.target,
-            failureSummary: n.failureSummary
+    const compactReport = parsedReport.flatMap((pageData) =>
+        pageData.violations.map((v) => ({
+            page: pageData.page,
+            issue: v.help,
+            impact: v.impact,
+            description: v.description,
+            helpUrl: v.helpUrl,
+            affectedNodes: v.nodes.slice(0, 3).map((n) => ({
+                target: n.target,
+                failureSummary: n.failureSummary?.slice(0, 200)
+            }))
         }))
-    }));
+    );
     
     let text="[]"
     try{

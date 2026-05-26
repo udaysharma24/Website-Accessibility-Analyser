@@ -58,6 +58,7 @@ function AnalyticsContent() {
       let prev2 = 0;
       let prev3 = 0;
       let prev4 = 0;
+      let totalScore = 0
       const urlParam = searchParams.get('url');
       const savedurl = sessionStorage.getItem("auditurl");
       const savedScore = sessionStorage.getItem("auditScore");
@@ -103,44 +104,74 @@ function AnalyticsContent() {
       console.log(`Message from server.js is: ${reportdata.message}`)
       const response2 = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/analytics_data?url=${urlParam}&audit_id=${audit_id_param}&reportpath=${reportdata.reportpath}`, { credentials: "include" });
       const data2 = await response2.json();
+      if (!data2?.audit) {
+
+        console.error("Audit data missing:", data2);
+
+        alert("Accessibility scan failed. Please try again.");
+
+        return;
+      }
       console.log(`data2 from /analytics_data is ${data2}`)
-      setaudit(data2.audit);
       setfixesdata(data2.fixes);
-      let penalty = 0;
       setcritical(0);
       setserious(0);
       setmoderate(0);
       setminor(0);
-      data2.audit.forEach(v => {
-        if (v.severity == "critical") {
-          penalty += 4; 
-          prev1++;
-        } 
-        else if (v.severity == "serious") {
-          penalty += 3; 
-          prev2++;
-        } 
-        else if (v.severity == "moderate") {
-          penalty += 2; 
-          prev3++;
-        } 
-        else if (v.severity == "minor") {
-          penalty++; 
-          prev4++;
-        }
+      let totalPages = data2.audit.length;
+      const auditData = data2.audit;
+      const groupedAudit = data2.audit;
+      console.log(groupedAudit);
+      setaudit(groupedAudit);
+      groupedAudit.forEach((pageData) => {
+
+        let pagePenalty = 0;
+
+        pageData.violations.forEach((v) => {
+
+          if(v.severity === "critical") {
+            pagePenalty += 0.8;
+            prev1++;
+          }
+
+          else if(v.severity === "serious") {
+            pagePenalty += 0.4;
+            prev2++;
+          }
+
+          else if(v.severity === "moderate") {
+            pagePenalty += 0.15;
+            prev3++;
+          }
+
+          else if(v.severity === "minor") {
+            pagePenalty += 0.05;
+            prev4++;
+          }
+
+        });
+
+        const pageScore = Math.max(
+          1,
+          Number((100 - pagePenalty).toFixed(1))
+        );
+
+        totalScore += pageScore;
+
       });
+
+      const overallScore = Number((totalScore / groupedAudit.length).toFixed(1));
+      setscore(overallScore);
       setcritical(prev1);
       setserious(prev2);
       setmoderate(prev3);
       setminor(prev4);
-      let ans = Math.max(1, (100 - penalty));
-      setscore(ans);
       sessionStorage.setItem("auditurl", urlParam);
-      sessionStorage.setItem("auditScore", ans);
+      sessionStorage.setItem("auditScore", overallScore);
       sessionStorage.setItem("auditCounts", JSON.stringify({
         critical: prev1, serious: prev2, moderate: prev3, minor: prev4
       }));
-      sessionStorage.setItem("auditTable", JSON.stringify(data2.audit));
+      sessionStorage.setItem("auditTable", JSON.stringify(groupedAudit));
       sessionStorage.setItem("auditFixes", JSON.stringify(data2.fixes));
       setloading(false);
     }
@@ -206,40 +237,140 @@ function AnalyticsContent() {
             </div>
           </div>
 
-          <div className="overflow-x-auto print:overflow-visible mt-8">
-            <table className="w-full border text-xs sm:text-sm border-gray-300 rounded-lg shadow-md">
-              <thead className="bg-gray-100 sticky top-0 print:static">
-                <tr>
-                  <th className="px-2 sm:px-4 py-2 border">S.No</th>
-                  <th className="px-2 sm:px-4 py-2 border"><span className="hidden sm:inline">WCAG </span>Rule</th>
-                  <th className="px-2 sm:px-4 py-2 border">Severity</th>
-                  <th className="px-2 sm:px-4 py-2 border">Violation</th>
-                  <th className="px-2 sm:px-4 py-2 border">HTML</th>
-                  <th className="px-2 sm:px-4 py-2 border"><span className="hidden sm:inline">CSS </span>Target</th>
-                  <th className="px-2 sm:px-4 py-2 border"><span className="hidden sm:inline">Failure </span>Summary</th>
-                  <th className="px-2 sm:px-4 py-2 border">Help</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-300">
-                {audit?.map((result) => (
-                  <tr key={result.id} className="hover:bg-gray-50">
-                    <td className="px-2 sm:px-4 py-2 border text-center">{++count}</td>
-                    <td className="px-2 sm:px-4 py-2 border text-center">{result.wcag_rule}</td>
-                    <td className="px-2 sm:px-4 py-2 border text-center">{result.severity}</td>
-                    <td className="px-2 sm:px-4 py-2 border text-center">{result.description}</td>
-                    <td className="px-2 sm:px-4 py-2 border font-mono text-xs sm:text-sm max-w-xs break-words">
-                      <code>{result.html_snippet}</code>
-                    </td>
-                    <td className="px-2 sm:px-4 py-2 border text-xs">{result.css_target}</td>
-                    <td className="px-2 sm:px-4 py-2 border text-xs max-w-lg break-words">{result.failure_summary}</td>
-                    <td className="px-2 sm:px-4 py-2 border text-blue-600 hover:underline text-center">
-                      <a href={result.help_url} target="_blank" rel="noopener noreferrer">View</a>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <div className="space-y-12 mt-8">
+
+          {audit?.map((pageData, pageIndex) => {
+
+            let count = 0;
+
+            return (
+
+              <div
+                key={pageIndex}
+                className="bg-white rounded-xl shadow-lg border overflow-hidden"
+              >
+
+                {/* PAGE HEADER */}
+
+                <div className="bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-6 py-4">
+
+                  <h2 className="text-lg sm:text-xl font-bold break-words">
+                    {pageData.page}
+                  </h2>
+
+                  <p className="text-sm opacity-90 mt-1">
+                    Total Violations: {pageData.violations.length}
+                  </p>
+
+                </div>
+
+                {/* TABLE */}
+
+                <div className="overflow-x-auto print:overflow-visible">
+
+                  <table className="w-full border text-xs sm:text-sm border-gray-300">
+
+                    <thead className="bg-gray-100 sticky top-0 print:static">
+
+                      <tr>
+                        <th className="px-2 sm:px-4 py-2 border">S.No</th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          <span className="hidden sm:inline">WCAG </span>Rule
+                        </th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          Severity
+                        </th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          Violation
+                        </th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          HTML
+                        </th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          <span className="hidden sm:inline">CSS </span>Target
+                        </th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          <span className="hidden sm:inline">Failure </span>Summary
+                        </th>
+
+                        <th className="px-2 sm:px-4 py-2 border">
+                          Help
+                        </th>
+                      </tr>
+
+                    </thead>
+
+                    <tbody className="divide-y divide-gray-300">
+
+                      {pageData.violations.map((result, idx) => (
+
+                        <tr
+                          key={idx}
+                          className="hover:bg-gray-50"
+                        >
+
+                          <td className="px-2 sm:px-4 py-2 border text-center">
+                            {++count}
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border text-center">
+                            {result.id}
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border text-center">
+                            {result.impact}
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border text-center">
+                            {result.description}
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border font-mono text-xs sm:text-sm max-w-xs break-words">
+                            <code>
+                              {result.nodes?.[0]?.html || "N/A"}
+                            </code>
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border text-xs">
+                            {result.nodes?.[0]?.target?.join(", ") || "N/A"}
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border text-xs max-w-lg break-words">
+                            {result.nodes?.[0]?.failureSummary || "N/A"}
+                          </td>
+
+                          <td className="px-2 sm:px-4 py-2 border text-blue-600 hover:underline text-center">
+
+                            <a
+                              href={result.helpUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              View
+                            </a>
+
+                          </td>
+
+                        </tr>
+
+                      ))}
+
+                    </tbody>
+
+                  </table>
+
+                </div>
+
+              </div>
+            );
+          })}
+        </div>
 
           <div className="w-full flex flex-col items-center mt-12">
             <h1 className="text-3xl sm:text-4xl font-bold text-blue-900 flex items-center gap-2 text-center">

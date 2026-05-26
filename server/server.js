@@ -240,23 +240,46 @@ async function startserver() {
         const reportpath= path.join(process.cwd(), "server", 'accessibility_report.json')
         if(!fs.existsSync(reportpath))
             return res.status(404).json({error: "Accessibility Report File Not found, Please run Accessibility Test first!"})
-        const rawdata= fs.readFileSync(reportpath)
-        const report= JSON.parse(rawdata)
-        const violations= report.violations
-        console.log(violations)
-        for(const violation of violations)
+        const report = JSON.parse(fs.readFileSync(reportpath, "utf-8"));
+
+        for (const pageData of report)
         {
-            const wcag_rule= violation.id
-            const severity= violation.impact
-            const description= violation.description
-            const help_url= violation.helpUrl
-            const resolved= false
-            for(const node of violation.nodes)
+            const pageUrl = pageData.page;
+
+            for (const violation of pageData.violations)
             {
-                const html_snippet= node.html
-                const css_target= node.target.join(', ')
-                const failure_summary= node.failureSummary
-                await pool.query("INSERT INTO audit_results(audit_id, wcag_rule, severity, description, resolved,html_snippet, css_target, failure_summary, help_url, url) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", [audit_id, wcag_rule, severity, description, resolved, html_snippet, css_target, failure_summary, help_url, url])
+                for (const node of violation.nodes)
+                {
+
+                    await pool.query(
+                        `
+                        INSERT INTO audit_results
+                        (
+                            audit_id,
+                            page_url,
+                            wcag_rule,
+                            severity,
+                            description,
+                            html_snippet,
+                            css_target,
+                            failure_summary,
+                            help_url
+                        )
+                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                        `,
+                        [
+                            audit_id,
+                            pageUrl,
+                            violation.id,
+                            violation.impact,
+                            violation.description,
+                            node.html,
+                            node.target?.join(", "),
+                            node.failureSummary,
+                            violation.helpUrl
+                        ]
+                    );
+                }
             }
         }
         res.status(200).json({message: `Accessibility Results inserted successfully in audit_results for ${url}!`, reportpath: reportpath})
@@ -305,19 +328,98 @@ async function startserver() {
         else    
             res.status(440).json({message: "User is not logged in"})
     })
-    app.get("/analytics_data", async(req, res)=>{
-        const url= req.query.url
-        const audit_id= req.query.audit_id
-        const reportpath= req.query.reportpath
-        if(!url)
-            return res.status(400).json({message: "No URL in session!!"})
-        else
+    app.get("/analytics_data", async(req, res) => {
+
+        const url = req.query.url;
+        const audit_id = req.query.audit_id;
+        const reportpath = req.query.reportpath;
+
+        if (!url)
         {
-            const result= await pool.query("SELECT * FROM audit_results WHERE audit_id=$1 ORDER BY id ASC", [audit_id]);
-            const aifixes= await getaccess_fixes(reportpath)
-            res.status(200).json({audit: result.rows, fixes: aifixes})
+            return res.status(400).json({
+                message: "No URL in session!!"
+            });
         }
-    })
+
+        try
+        {
+
+            const result = await pool.query(
+                "SELECT * FROM audit_results WHERE audit_id=$1 ORDER BY id ASC",
+                [audit_id]
+            );
+
+            const rows = result.rows;
+
+            // =========================================
+            // GROUP RESULTS PAGE-WISE
+            // =========================================
+
+            const groupedAudit = Object.values(
+
+                rows.reduce((acc, row) => {
+
+                    if (!acc[row.page_url])
+                    {
+                        acc[row.page_url] = {
+                            page: row.page_url,
+                            violations: []
+                        };
+                    }
+
+                    acc[row.page_url].violations.push({
+
+                        id: row.wcag_rule,
+
+                        impact: row.severity,
+
+                        description: row.description,
+
+                        helpUrl: row.help_url,
+
+                        nodes: [
+                            {
+                                html: row.html_snippet,
+
+                                target: row.css_target
+                                    ? row.css_target.split(", ")
+                                    : [],
+
+                                failureSummary: row.failure_summary
+                            }
+                        ]
+                    });
+
+                    return acc;
+
+                }, {})
+            );
+
+            // =========================================
+            // AI FIXES
+            // =========================================
+
+            const aifixes = await getaccess_fixes(reportpath);
+
+            // =========================================
+            // RESPONSE
+            // =========================================
+
+            res.status(200).json({
+                audit: groupedAudit,
+                fixes: aifixes
+            });
+
+        }
+        catch(err)
+        {
+            console.error(err);
+
+            res.status(500).json({
+                error: "Failed to fetch analytics data"
+            });
+        }
+    });
     app.listen(port, ()=>{
         console.log(`Server listening on port ${port}`)
     })
