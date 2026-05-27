@@ -5,3 +5,32 @@
     display: none;
   }
 }
+@media print {
+
+  body {
+    background: white !important;
+  }
+
+  @page {
+    margin: 12mm;
+    size: auto;
+  }
+
+  .print-hidden {
+    display: none !important;
+  }
+
+  .print-break {
+    page-break-before: always;
+  }
+
+  .avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-shadow-none {
+    box-shadow: none !important;
+  }
+
+}

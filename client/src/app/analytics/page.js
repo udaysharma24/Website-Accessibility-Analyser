@@ -6,6 +6,7 @@ import { Chart as ChartJS, ArcElement, Tooltip, Legend } from "chart.js";
 import { Poppins } from "next/font/google";
 import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon } from "lucide-react";
 import { useSearchParams } from 'next/navigation';
+import PrintReport from "@/components/PrintReport";
 
 const poppins = Poppins({
   subsets: ['latin'],
@@ -129,22 +130,22 @@ function AnalyticsContent() {
 
         pageData.violations.forEach((v) => {
 
-          if(v.severity === "critical") {
+          if(v.impact === "critical") {
             pagePenalty += 0.8;
             prev1++;
           }
 
-          else if(v.severity === "serious") {
+          else if(v.impact === "serious") {
             pagePenalty += 0.4;
             prev2++;
           }
 
-          else if(v.severity === "moderate") {
+          else if(v.impact === "moderate") {
             pagePenalty += 0.15;
             prev3++;
           }
 
-          else if(v.severity === "minor") {
+          else if(v.impact === "minor") {
             pagePenalty += 0.05;
             prev4++;
           }
@@ -171,6 +172,7 @@ function AnalyticsContent() {
       sessionStorage.setItem("auditCounts", JSON.stringify({
         critical: prev1, serious: prev2, moderate: prev3, minor: prev4
       }));
+      console.log(`prev1=${prev1}, prev2=${prev2}, prev3=${prev3}, prev4=${prev4}`)
       sessionStorage.setItem("auditTable", JSON.stringify(groupedAudit));
       sessionStorage.setItem("auditFixes", JSON.stringify(data2.fixes));
       setloading(false);
@@ -192,7 +194,7 @@ function AnalyticsContent() {
 
   return (
     <div className="relative w-full">
-      <div id="report" className={`${poppins.className} min-h-screen relative print:block mb-4`}>
+      <div id="report" className={`${poppins.className} min-h-screen relative print:hidden mb-4`}>
         <div className="flex items-center justify-between px-4 sm:px-8 py-4">
           <img className="h-12 sm:h-16" src="/IAlogo.png" alt="logo" />
           <button
@@ -212,7 +214,27 @@ function AnalyticsContent() {
             </p>
           </div>
         )}
+        {/* PRINT-ONLY PROFESSIONAL REPORT HEADER */}
 
+        <div className="hidden print:block text-center mb-10">
+
+          <h1 className="text-4xl font-bold text-blue-700">
+            IntelliAccess Accessibility Report
+          </h1>
+
+          <p className="mt-3 text-lg">
+            Website Accessibility Audit
+          </p>
+
+          <p className="mt-2 text-gray-600 break-all">
+            {url}
+          </p>
+
+          <p className="mt-2 text-sm text-gray-500">
+            Generated on {new Date().toLocaleString()}
+          </p>
+
+        </div>
         <div className="bg-gray-100 p-4 sm:p-6 lg:p-8">
           <div className="flex flex-wrap items-center justify-center gap-2 mb-6 border-b border-gray-300 pb-2 text-center">
             <span className="text-2xl sm:text-3xl font-bold">Accessibility Analytics of - </span>
@@ -245,10 +267,7 @@ function AnalyticsContent() {
 
             return (
 
-              <div
-                key={pageIndex}
-                className="bg-white rounded-xl shadow-lg border overflow-hidden"
-              >
+              <div key={pageIndex} className="bg-white rounded-xl shadow-lg border overflow-hidden mt-10 avoid-break print-break print-shadow-none">
 
                 {/* PAGE HEADER */}
 
@@ -280,7 +299,7 @@ function AnalyticsContent() {
                         </th>
 
                         <th className="px-2 sm:px-4 py-2 border">
-                          Severity
+                          Impact
                         </th>
 
                         <th className="px-2 sm:px-4 py-2 border">
@@ -401,12 +420,42 @@ function AnalyticsContent() {
       </div>
 
       <button
-        onClick={() => { window.print() }}
-        className="fixed bottom-4 right-4 px-4 py-2 bg-slate-500 cursor-pointer text-white rounded hover:bg-slate-600 print:hidden text-sm sm:text-base"
-      >
-        Print Report
-      </button>
+      onClick={() => window.print()}
+      className="
+        fixed
+        bottom-4
+        right-4
+        px-5
+        py-3
+        bg-blue-700
+        text-white
+        rounded-xl
+        shadow-lg
+        hover:bg-blue-800
+        transition
+        z-50
+        print:hidden
+      "
+    >
+      Print Report
+    </button>
+
+
+    {/* PROFESSIONAL PRINT REPORT */}
+
+    <PrintReport
+      url={url}
+      score={score}
+      critical={critical}
+      serious={serious}
+      moderate={moderate}
+      minor={minor}
+      audit={audit}
+      fixesdata={fixesdata}
+    />
+
     </div>
+    
   );
 }
 
