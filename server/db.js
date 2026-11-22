@@ -3,7 +3,6 @@ dotenv.config({ path: "./server/.env" });
 import {Pool} from "pg"
 
 const isProduction = process.env.NODE_ENV === "production"
-console.log("DB_URL =", process.env.DB_URL);
 const pool = new Pool({
   connectionString: process.env.DB_URL,
   ssl:
@@ -19,7 +18,7 @@ pool.on('error', (err) => {
 async function conn(){
     try
     {
-        await pool.connect()
+        await pool.query("SELECT 1")
         console.log("Connected to PostgreSQL using async/await")
     }
     catch(error)

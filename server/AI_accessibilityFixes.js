@@ -1,7 +1,5 @@
 import fs from "fs"
 import { GoogleGenAI } from "@google/genai";
-console.log("KEY =", process.env.GEMINI_API_KEY?.slice(-10))
-
 const ai= new GoogleGenAI({apiKey: process.env.GEMINI_API_KEY})
 
 export default async function getaccess_fixes(reportpath){

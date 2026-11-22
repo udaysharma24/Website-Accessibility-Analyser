@@ -48,7 +48,6 @@ async function startserver() {
     app.set("trust proxy", 1)
     app.use(cookieParser())
     app.use(express.json())
-    console.log("SESSION_SECRET =", process.env.SESSION_SECRET);
     app.use(session({
         store: new PgSession({
             pool: pool,
