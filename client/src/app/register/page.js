@@ -1,6 +1,11 @@
 "use client"
-import { useState } from "react"
+
+import { useEffect, useState } from "react"
+import { useRouter } from "next/navigation"
+import Link from "next/link"
 import { Poppins } from "next/font/google"
+import Image from "next/image"
+import { API_URL, fetchJson } from "@/lib/api"
 
 const poppins = Poppins({
   subsets: ["latin"],
@@ -8,87 +13,164 @@ const poppins = Poppins({
 })
 
 export default function Register() {
-  const [username, setusername] = useState("")
-  const [email, setemail] = useState("")
-  const [password, setpassword] = useState("")
+  const router = useRouter()
+  const [username, setUsername] = useState("")
+  const [email, setEmail] = useState("")
+  const [password, setPassword] = useState("")
+  const [errorMessage, setErrorMessage] = useState("")
+  const [canRequestAnotherLink, setCanRequestAnotherLink] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [emailAuthEnabled, setEmailAuthEnabled] = useState(false)
 
-  async function handleclick(e) {
-    e.preventDefault()
-    const response = await fetch(
-      `${process.env.NEXT_PUBLIC_API_URL}/register`,
-      {
+  useEffect(() => {
+    let active = true
+    fetchJson(`${API_URL}/features`, { cache: "no-store" })
+      .then((features) => {
+        if (active) setEmailAuthEnabled(features?.emailAuthEnabled === true)
+      })
+      .catch((error) => {
+        console.warn("Email registration availability could not be confirmed:", error)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  async function handleSubmit(event) {
+    event.preventDefault()
+    if (submitting || !emailAuthEnabled) return
+
+    setSubmitting(true)
+    setErrorMessage("")
+    setCanRequestAnotherLink(false)
+    try {
+      await fetchJson(`${API_URL}/register`, {
         method: "POST",
-        headers: { "Content-type": "application/json" },
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ username, email, password }),
-      }
-    )
-    const data = await response.json()
-    alert(data.message)
-    console.log(data)
+      })
+      router.push("/verification-pending")
+    } catch (error) {
+      console.error("Registration request failed:", error)
+      setErrorMessage(error.message)
+      setCanRequestAnotherLink(error.code === "VERIFICATION_EMAIL_DELIVERY_FAILED")
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   return (
-    <div className={`flex flex-col md:flex-row min-h-screen ${poppins.className}`}>
-      <div className="w-full md:w-1/2 flex flex-col items-center md:items-start px-6 sm:px-10 md:px-16 lg:px-24 py-6">
-        
-        <img
-          className="h-12 sm:h-14 md:h-16 mb-6 self-start"
+    <main className={`flex min-h-screen flex-col md:flex-row ${poppins.className}`}>
+      <section className="flex w-full flex-col items-center px-6 py-6 sm:px-10 md:w-1/2 md:items-start md:px-16 lg:px-24">
+        <Image
+          unoptimized
+          width={407}
+          height={166}
+          className="mb-6 h-12 self-start sm:h-14 md:h-16"
           src="/IAlogo.png"
-          alt="logo"
+          alt="IntelliAccess"
         />
 
-        <h1 className="text-2xl sm:text-3xl md:text-4xl font-bold text-black mb-2 text-center md:text-left">
-          Register
+        <h1 className="mb-2 text-center text-2xl font-bold text-slate-950 sm:text-3xl md:text-left md:text-4xl">
+          Create your account
         </h1>
-        <p className="text-gray-500 text-base sm:text-lg mb-6 text-center md:text-left">
-          Please enter your details
+        <p className="mb-6 text-center text-base text-slate-600 sm:text-lg md:text-left">
+          Enter your details to get started.
         </p>
 
-        <label className="w-full md:w-3/4 text-sm sm:text-base font-medium text-black mb-1">
-          Name
-        </label>
-        <input
-          type="text"
-          name="username"
-          onChange={(e) => setusername(e.target.value)}
-          className="w-full md:w-3/4 border border-gray-300 px-3 py-2 rounded-lg mb-4 text-sm sm:text-base"
-        />
+        {!emailAuthEnabled && (
+          <div className="mb-5 w-full rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 md:w-3/4" role="status" aria-live="polite">
+            <p>Email-based registration is temporarily unavailable. Google sign-in remains available.</p>
+            <Link href="/login" className="mt-1 inline-block font-semibold underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">
+              Continue to sign in
+            </Link>
+          </div>
+        )}
 
-        <label className="w-full md:w-3/4 text-sm sm:text-base font-medium text-black mb-1">
-          Email Address
-        </label>
-        <input
-          type="email"
-          name="email"
-          onChange={(e) => setemail(e.target.value)}
-          className="w-full md:w-3/4 border border-gray-300 px-3 py-2 rounded-lg mb-4 text-sm sm:text-base"
-        />
+        <form onSubmit={handleSubmit} className="w-full md:w-3/4" aria-busy={submitting}>
+          <label htmlFor="register-name" className="mb-1 block text-sm font-medium text-slate-900 sm:text-base">
+            Name
+          </label>
+          <input
+            id="register-name"
+            type="text"
+            name="username"
+            autoComplete="name"
+            required
+            disabled={!emailAuthEnabled || submitting}
+            value={username}
+            onChange={(event) => setUsername(event.target.value)}
+            className="mb-4 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:text-base"
+          />
 
-        <label className="w-full md:w-3/4 text-sm sm:text-base font-medium text-black mb-1">
-          Password
-        </label>
-        <input
-          type="password"
-          name="password"
-          onChange={(e) => setpassword(e.target.value)}
-          className="w-full md:w-3/4 border border-gray-300 px-3 py-2 rounded-lg mb-6 text-sm sm:text-base"
-        />
+          <label htmlFor="register-email" className="mb-1 block text-sm font-medium text-slate-900 sm:text-base">
+            Email address
+          </label>
+          <input
+            id="register-email"
+            type="email"
+            name="email"
+            autoComplete="email"
+            required
+            disabled={!emailAuthEnabled || submitting}
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            className="mb-4 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:text-base"
+          />
 
-        <button
-          onClick={handleclick}
-          className="w-full md:w-3/4 bg-blue-500 text-white py-2 rounded-lg text-sm sm:text-base hover:bg-blue-600 transition"
-        >
-          Sign In
-        </button>
-      </div>
+          <label htmlFor="register-password" className="mb-1 block text-sm font-medium text-slate-900 sm:text-base">
+            Password
+          </label>
+          <input
+            id="register-password"
+            type="password"
+            name="password"
+            autoComplete="new-password"
+            required
+            disabled={!emailAuthEnabled || submitting}
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            className="mb-6 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:text-base"
+          />
 
-      <div className="hidden md:flex w-full md:w-1/2 items-center justify-center overflow-hidden">
-        <img
-          className="object-cover h-full w-full"
+          {errorMessage && (
+            <div className="mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert" aria-live="assertive">
+              <p>{errorMessage}</p>
+              {canRequestAnotherLink && (
+                <Link
+                  href="/verification-pending"
+                  className="mt-2 inline-block rounded font-medium underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                >
+                  Try requesting a verification link again
+                </Link>
+              )}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting || !emailAuthEnabled}
+            className="w-full rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-wait disabled:opacity-60 sm:text-base"
+          >
+            {submitting ? "Creating account..." : "Create Account"}
+          </button>
+          <p className="mt-3 min-h-5 text-sm text-slate-600" role="status" aria-live="polite">
+            {submitting ? "Submitting your account request." : ""}
+          </p>
+        </form>
+      </section>
+
+      <div className="hidden w-full items-center justify-center overflow-hidden md:flex md:w-1/2">
+        <Image
+          unoptimized
+          width={7730}
+          height={7730}
+          className="h-full w-full object-cover"
           src="/register_page.jpg"
-          alt="image"
+          alt=""
         />
       </div>
-    </div>
+    </main>
   )
 }

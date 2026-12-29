@@ -1,63 +1,56 @@
 import passport from "passport";
 import { Strategy as GoogleStrategy } from "passport-google-oauth2";
+import pool from "./db.js";
+import { getGoogleIdentity } from "./accountService.js";
 
-if (
-  process.env.GOOGLE_CLIENT_ID &&
-  process.env.GOOGLE_CLIENT_SECRET
-) {
+passport.serializeUser((user, done) => {
+  const internalId = String(user?.id ?? "");
+  if (!/^[1-9]\d*$/.test(internalId)) {
+    return done(new Error("Cannot serialize an invalid internal user identity."));
+  }
+  return done(null, internalId);
+});
+
+passport.deserializeUser(async (internalId, done) => {
+  if (typeof internalId !== "string" || !/^[1-9]\d*$/.test(internalId)) {
+    return done(null, false);
+  }
+  try {
+    const result = await pool.query(
+      `SELECT id, username, email, google_id, verified
+       FROM users
+       WHERE id = $1
+       LIMIT 1`,
+      [internalId]
+    );
+    return done(null, result.rows[0] || false);
+  } catch (error) {
+    return done(error);
+  }
+});
+
+if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+  const isProduction = process.env.NODE_ENV === "production";
+  const backendUrl = (process.env.BACKEND_URL ||
+    (isProduction ? "https://intelliaccess.onrender.com" : `http://localhost:${process.env.PORT || 3001}`))
+    .replace(/\/+$/, "");
 
   passport.use(
     new GoogleStrategy(
       {
         clientID: process.env.GOOGLE_CLIENT_ID,
         clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        callbackURL: "http://localhost:3000/auth/callback/google",
-        passReqToCallback: true,
+        callbackURL: process.env.GOOGLE_CALLBACK_URL || `${backendUrl}/auth/callback/google`,
       },
-      async (req, accessToken, refreshToken, profile, done) => {
-        return done(null, profile);
+      (accessToken, refreshToken, profile, done) => {
+        try {
+          return done(null, getGoogleIdentity(profile));
+        } catch (error) {
+          return done(error);
+        }
       }
     )
   );
-
 } else {
-  console.log("⚠️ Google OAuth disabled");
+  console.warn("Google OAuth is disabled because its client credentials are not configured.");
 }
-
-/*import { Strategy as GoogleStrategy } from "passport-google-oauth2"
-import pool from "./db.js"
-import passport from "passport"
-
-passport.use(new GoogleStrategy({
-        clientID: process.env.GOOGLE_CLIENT_ID,
-        clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        callbackURL: `https://intelliaccess.onrender.com/auth/callback/google`,
-        passReqToCallback: true
-    }, async (req, accessToken, refreshToken, profile, done)=>{
-        try{
-            const email= profile.emails[0].value
-            const result= await pool.query("SELECT * from googleusers where email=$1", [email])
-            if(result.rows.length>0)
-            {
-                return done(null, result.rows[0])
-            }
-            else
-            {
-                const insertedquery= await pool.query("INSERT INTO googleusers(google_id, displayname, email) VALUES ($1, $2, $3) RETURNING *", [profile.id ,profile.displayName, email])
-                return done(null, insertedquery.rows[0])
-            }
-        }
-        catch(err){
-            done(err, null)
-        }
-    }
-))
-
-passport.serializeUser((user, done)=>{
-    done(null, user.id)
-})
-
-passport.deserializeUser(async(id, done)=>{
-    const result= await pool.query("SELECT * from googleusers where id=$1", [id])
-    done(null, result.rows[0])
-})*/

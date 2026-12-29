@@ -1,15 +1,18 @@
 import dotenv from "dotenv";
-dotenv.config({ path: "./server/.env" });
 import {Pool} from "pg"
+import path from "path";
+import { fileURLToPath } from "url";
+import { createDatabaseConfig } from "./databaseConfig.js";
+
+const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.join(serverDirectory, ".env") });
 
 const isProduction = process.env.NODE_ENV === "production"
-const pool = new Pool({
-  connectionString: process.env.DB_URL,
-  ssl:
-    process.env.NODE_ENV === "production"
-      ? { rejectUnauthorized: false }
-      : false,
-});
+if (!process.env.DB_URL) {
+    throw new Error("DB_URL must be configured before the server can start.");
+}
+
+const pool = new Pool(createDatabaseConfig(process.env.DB_URL, isProduction));
 
 pool.on('error', (err) => {
   console.error('Unexpected error on idle client', err);
@@ -23,7 +26,7 @@ async function conn(){
     }
     catch(error)
     {
-        console.log("Connection Error: ", error)
+        console.error("PostgreSQL connection check failed:", error)
     }
 }
 

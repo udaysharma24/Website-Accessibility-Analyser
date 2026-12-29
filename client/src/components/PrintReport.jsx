@@ -1,5 +1,7 @@
 "use client";
 
+import Image from "next/image";
+
 export default function PrintReport({
   url,
   score,
@@ -8,11 +10,9 @@ export default function PrintReport({
   moderate,
   minor,
   audit,
-  fixesdata
+  fixesdata,
+  generatedAt
 }) {
-
-  const generatedDate = new Date().toLocaleString();
-
   const totalViolations =
     critical + serious + moderate + minor;
 
@@ -28,7 +28,10 @@ export default function PrintReport({
 
             <div className="flex flex-col items-start">
 
-                <img
+                <Image
+                    unoptimized
+                    width={407}
+                    height={166}
                     src="/IAlogo.png"
                     alt="IntelliAccess Logo"
                     className="w-72 h-auto object-contain"
@@ -47,7 +50,7 @@ export default function PrintReport({
                 </p>
 
                 <p className="text-sm text-slate-600 mt-4">
-                    {new Date().toLocaleString()}
+                    {generatedAt}
                 </p>
 
             </div>

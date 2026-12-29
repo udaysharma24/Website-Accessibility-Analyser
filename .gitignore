@@ -46,5 +46,6 @@ next-env.d.ts
 /server/node_modules
 /server/dist
 /server/build
+/server/accessibility_reports
 /server/.env
 

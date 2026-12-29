@@ -1,6 +1,7 @@
 "use client"
 import { useRouter } from "next/navigation";
 import { Poppins } from "next/font/google";
+import Image from "next/image";
 
 const poppins = Poppins({
   subsets: ["latin"],
@@ -19,7 +20,10 @@ export default function Home() {
       className={`relative bg-[url('/analytics-bg.jpg')] min-h-screen bg-cover bg-center flex flex-col ${poppins.className}`}
     >
       <div className="absolute top-4 left-4">
-        <img
+        <Image
+          unoptimized
+          width={425}
+          height={185}
           className="h-12 sm:h-16 md:h-20 lg:h-24 xl:h-28 w-auto"
           src="/IAlogo_dark.png"
           alt="logo"
