@@ -1,30 +1,47 @@
-import fs from "fs"
 import { GoogleGenAI } from "@google/genai";
-const ai= new GoogleGenAI({apiKey: process.env.GEMINI_API_KEY})
+import { MAX_AUDIT_REPORT_BYTES } from "./auditReports.js";
 
-export default async function getaccess_fixes(reportpath){
-    const report= fs.readFileSync(reportpath, "utf-8")
-    console.log(report.length)
-    const parsedReport = JSON.parse(report);
+const MAX_RECOMMENDATION_ISSUES = 30;
+const MAX_TEXT_LENGTH = 1000;
+export const AI_RECOMMENDATION_MODEL = "gemini-3.5-flash";
 
-    const compactReport = parsedReport.flatMap((pageData) =>
-        pageData.violations.map((v) => ({
-            page: pageData.page,
-            issue: v.help,
-            impact: v.impact,
-            description: v.description,
-            helpUrl: v.helpUrl,
-            affectedNodes: v.nodes.slice(0, 3).map((n) => ({
-                target: n.target,
-                failureSummary: n.failureSummary?.slice(0, 200)
+function truncateText(value, maxLength = MAX_TEXT_LENGTH) {
+    return typeof value === "string" ? value.slice(0, maxLength) : "";
+}
+
+export default async function getaccess_fixes(report){
+    try {
+        if (!Array.isArray(report)) {
+            throw new Error("The saved accessibility report is invalid.");
+        }
+        if (Buffer.byteLength(JSON.stringify(report), "utf8") > MAX_AUDIT_REPORT_BYTES) {
+            throw new Error("The accessibility report exceeds the AI input size limit.");
+        }
+        const compactReport = report.flatMap((pageData) =>
+            pageData.violations.map((violation) => ({
+                page: truncateText(pageData.page, 500),
+                issue: truncateText(violation.help),
+                impact: truncateText(violation.impact, 50),
+                description: truncateText(violation.description),
+                helpUrl: truncateText(violation.helpUrl, 1000),
+                affectedNodes: violation.nodes.slice(0, 3).map((node) => ({
+                    target: Array.isArray(node.target)
+                        ? node.target.slice(0, 10).map((target) => truncateText(target, 200))
+                        : [],
+                    failureSummary: truncateText(node.failureSummary, 200)
+                }))
             }))
-        }))
-    );
-    
-    let text="[]"
-    try{
+        ).slice(0, MAX_RECOMMENDATION_ISSUES);
+        if (!compactReport.length) {
+            return [];
+        }
+        if (!process.env.GEMINI_API_KEY) {
+            throw new Error("GEMINI_API_KEY is not configured.");
+        }
+
+        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
         const response= await ai.models.generateContent({
-            model: "gemini-3.5-flash",
+            model: AI_RECOMMENDATION_MODEL,
             contents: `You are a senior web accessibility expert. Analyze the following accessibility issues detected by axe-core.For each issue:
             - explain the actual problem briefly
             - provide a practical developer fix
@@ -45,35 +62,18 @@ export default async function getaccess_fixes(reportpath){
                     thinkingBudget: 0
                 },
                 temperature: 0.2,
-                maxOutputTokens: 4000
+                maxOutputTokens: 3000
             }
         });
-        text= response.text || "[]"
+        let text = response.text || "[]";
         text = text.replace(/^```json\s*/, "").replace(/```$/, "").replace(/,\s*([\]}])/g, "$1").replace(/[\u0000-\u0009\u000B\u000C\u000E-\u001F]+/g, "").trim();
-        try
-        {
-            if(fs.existsSync(reportpath)){
-                fs.unlinkSync(reportpath); 
-                console.log(`Deleted ${reportpath} after inserting into AIAccessibilityFixes file`);
-            }
-        } 
-        catch(err){
-            console.error("Error deleting accessibility report:", err);
+        const fixes = JSON.parse(text);
+        if (!Array.isArray(fixes)) {
+            throw new Error("AI response was not a JSON array.");
         }
-        return JSON.parse(text)
-    }
-    catch(err){
-        console.error("Could not parse AI Output as JSON:", err, "\nRaw Text is: \n", text)
-        try
-        {
-            if(fs.existsSync(reportpath)){
-                fs.unlinkSync(reportpath); 
-                console.log(`Deleted ${reportpath} after encountering some issue in AIAccessibilityIssue file`);
-            }
-        } 
-        catch(err){
-            console.error("Error deleting accessibility report:", err);
-        }
-        return []
+        return fixes;
+    } catch (error) {
+        console.error("AI accessibility recommendations failed:", error);
+        throw new Error("AI accessibility recommendations could not be generated.", { cause: error });
     }
 }

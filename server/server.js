@@ -1,53 +1,115 @@
 import dotenv from "dotenv"
-import "dotenv/config"
-dotenv.config({ path: "./server/.env" });
-
 import express from "express"
 import cors from "cors"
 import { fileURLToPath } from "url"
 import path from "path"
+import { dirname } from "path"
 import bcrypt from "bcrypt"
 import pool from "./db.js"
 import session from "express-session"
 import { UAParser } from "ua-parser-js"
-import fs from "fs"
-import { dirname } from "path"
 import accessibilityTest from "./accessibilityTest.js"
 import passport from "passport"
-import { profile } from "console"
-
-import "./passportConfig.js"
-import getaccess_fixes from "./AI_accessibilityFixes.js"
+import getaccess_fixes, { AI_RECOMMENDATION_MODEL } from "./AI_accessibilityFixes.js"
 import nodemailer from "nodemailer"
 import crypto from "crypto"
 import helmet from "helmet";
 import connect_pg from "connect-pg-simple"
 import cookieParser from "cookie-parser"
+import { createCorsConfig } from "./corsConfig.js"
+import {
+    consumeOAuthState,
+    hashVerificationToken,
+    issueOAuthState,
+    normalizeEmail,
+    verifyPasswordHash
+} from "./authUtils.js"
+import {
+    AccountServiceError,
+    authenticateVerificationResend,
+    consumeNativeVerificationToken,
+    deliverThenRotateNativeVerificationToken,
+    linkGoogleAccount,
+    registerNativeAccount,
+    resolveGoogleAccount
+} from "./accountService.js"
+import { authorizeAudit, getAuditOwnerId, getSessionIdentity } from "./auditAuthorization.js"
+import { establishLoginSession } from "./sessionAuth.js"
+import {
+    AuditReportConflictError,
+    AuditReportTooLargeError,
+    loadAuditReport,
+    storeAuditReport,
+    toAnalyticsReport
+} from "./auditReports.js"
+import { fetchPublicUrl, normalizeHttpUrl, ScannerConfigurationError, UrlSecurityError } from "./urlSecurity.js"
+import { createCsrfProtection, createCsrfToken } from "./csrfProtection.js"
+import { createRateLimiters } from "./rateLimits.js"
+import { getCachedRecommendations } from "./recommendationCache.js"
+import { methodNotAllowed } from "./httpMethodGuard.js"
+import {
+    createFeatureGate,
+    getDeploymentFeatures,
+    sendFeatureUnavailable
+} from "./deploymentFeatures.js"
+import {
+    logVerificationOperationFailure,
+    sendVerificationEmail,
+    VerificationEmailDeliveryError
+} from "./verificationEmail.js"
 
 const PgSession= connect_pg(session)
+const VERIFICATION_TOKEN_TTL_MS = 24 * 60 * 60 * 1000
+const REGISTRATION_RESPONSE_MESSAGE =
+    "If the account can be registered, a verification email will be sent."
+const VERIFICATION_RESEND_RESPONSE_MESSAGE =
+    "If the supplied credentials belong to an unverified account, a verification email will be sent."
 
 const _filename= fileURLToPath(import.meta.url)
 const __dirname= dirname(_filename)
+dotenv.config({ path: path.join(__dirname, ".env") });
 
 const app= express()
 const port= process.env.PORT || 3001
+let scanInProgress = false
+
+function saveSession(req) {
+    return new Promise((resolve, reject) => {
+        req.session.save((error) => error ? reject(error) : resolve());
+    });
+}
+
+function sessionAuthFailure(req, res) {
+    const identity = getSessionIdentity(req);
+    if (identity.kind === "invalid") {
+        res.status(401).json({
+            code: "AUTHENTICATION_REQUIRED",
+            message: "Your session is no longer valid. Sign in again."
+        });
+        return null;
+    }
+    return identity;
+}
 
 async function startserver() {
-    app.use(cors({
-        origin: process.env.CLIENT_URL,
-        credentials: true,
-        methods: ["GET","POST","PUT","DELETE","OPTIONS"],
-        allowedHeaders: ["Content-Type", "Authorization"]
-    }));
-    app.options("*", cors({
-        origin: process.env.CLIENT_URL,
-        credentials: true,
-        methods: ["GET","POST","PUT","DELETE","OPTIONS"],
-        allowedHeaders: ["Content-Type", "Authorization"]
-    }));
-    app.set("trust proxy", 1)
+    const isProduction = process.env.NODE_ENV === "production";
+    if (!process.env.SESSION_SECRET) {
+        throw new Error("SESSION_SECRET must be configured before the server can start.");
+    }
+
+    const { clientUrl, corsOptions, allowedOrigins } = createCorsConfig(process.env);
+    const rateLimits = createRateLimiters(process.env);
+    const deploymentFeatures = getDeploymentFeatures(process.env);
+    const emailAuthGate = createFeatureGate("emailAuthEnabled", deploymentFeatures);
+    const newScansGate = createFeatureGate("newScansEnabled", deploymentFeatures);
+    const dummyPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
+
+    app.use(cors(corsOptions));
+    app.options("*", cors(corsOptions));
+    app.set("trust proxy", isProduction ? 1 : false)
     app.use(cookieParser())
-    app.use(express.json())
+    app.use(express.json({ limit: "64kb" }))
+    app.use(express.urlencoded({ extended: false, limit: "16kb", parameterLimit: 100 }))
     app.use(session({
         store: new PgSession({
             pool: pool,
@@ -59,153 +121,281 @@ async function startserver() {
         saveUninitialized: false,
         cookie: {
             maxAge: 1000 * 60 * 60 * 24, // 1 day
-            secure: true,                // required with sameSite: "none"
+            secure: isProduction,
             httpOnly: true,              // prevent JS access
-            sameSite: "none",            // allow cross-site cookies
+            sameSite: isProduction ? "none" : "lax",
         },
     }));
+    await import("./passportConfig.js");
     app.use(passport.initialize())
     app.use(passport.session())
     app.use(helmet())
-    app.post("/register", async(req, res)=>{
-        console.log(req.body)
+    app.use(createCsrfProtection({
+        allowedOrigins,
+        sessionSecret: process.env.SESSION_SECRET
+    }));
+    const asyncRoute = (handler) => (req, res, next) =>
+        Promise.resolve().then(() => handler(req, res, next)).catch(next);
+
+    app.get("/csrf-token", rateLimits.csrf, asyncRoute(async(req, res) => {
+        req.session.csrfReady = true;
+        await saveSession(req);
+        res.set("Cache-Control", "no-store");
+        return res.status(200).json({
+            csrfToken: createCsrfToken(req.sessionID, process.env.SESSION_SECRET)
+        });
+    }));
+
+    app.get("/health", async (req, res) => {
+        try {
+            await pool.query("SELECT 1");
+            return res.status(200).json({ status: "ok" });
+        } catch (error) {
+            console.error("Health check database query failed:", error);
+            return res.status(503).json({ status: "unavailable", dependency: "database" });
+        }
+    });
+    app.get("/features", (req, res) => {
+        res.set("Cache-Control", "no-store");
+        return res.status(200).json(deploymentFeatures);
+    });
+    app.post("/register", ...rateLimits.registration, emailAuthGate, asyncRoute(async(req, res)=>{
         const username= req.body.username
-        const email= req.body.email
+        const email = normalizeEmail(req.body?.email)
         const password= req.body.password
-        const token= crypto.randomBytes(32).toString("hex")
+        if (!email || typeof password !== "string" || !password) {
+            return res.status(400).json({ message: "Please don't leave the fields empty!" });
+        }
+
+        const token = crypto.randomBytes(32).toString("hex");
         const hashedpassword= await bcrypt.hash(password, 10)
-        let result
         try
         {
-            result= await pool.query("INSERT INTO users(username, email, password, verified, verify_token) VALUES($1, $2, $3, $4, $5) RETURNING *",[username, email, hashedpassword, false, token])
+            await registerNativeAccount(pool, {
+                username,
+                email,
+                passwordHash: hashedpassword,
+                verificationTokenHash: hashVerificationToken(token),
+                verificationTokenExpiresAt: new Date(Date.now() + VERIFICATION_TOKEN_TTL_MS)
+            });
         }
         catch(err)
         {
-            console.error("Error inserting User: ", err)
-            if(err.code==="23505")
-                return res.status(400).json({message: "This User already exists"})
-            else if(err.code==="23502")
-                return res.status(400).json({message: "Please don't leave the fields empty!"})
+            if (err instanceof AccountServiceError) {
+                if (err.code === "ACCOUNT_EXISTS") {
+                    console.info(
+                        "[IntelliAccess] Registration request matched an existing account; no verification email sent."
+                    );
+                    return res.set("Cache-Control", "no-store")
+                        .status(202)
+                        .json({ message: REGISTRATION_RESPONSE_MESSAGE });
+                }
+                return res.status(err.status).json({ message: err.message });
+            }
+            logVerificationOperationFailure("registration", "registration-database", err);
             return res.status(500).json({ error: "Database error" })
         }
-        let transporter = nodemailer.createTransport({
-            service: 'gmail',
-            auth: {
-                user: process.env.EMAIL,
-                pass: process.env.EMAIL_PASS
-            }
-        });
-        const verifyinglink= `https://intelliaccess.onrender.com/verify/${token}`
-        let mailOptions = {
-            from: process.env.EMAIL,
-            to: email,
-            subject: 'Intelliaccess account Verification mail',
-            html:  `<p>Hello ${username},</p>
-                    <p>Please verify your email by clicking below:</p>
-                    <a href="${verifyinglink}">Verify Email</a>`
-        };
         try {
-            const info = await transporter.sendMail(mailOptions);
-            console.log('Email sent: ' + info.response);
-            return res.status(201).json({message: "Please check your mailbox and verify by clicking the link", user: result.rows[0]});
-        } catch (err) {
-            console.log(err);
-            return res.status(500).json({error: "Error sending verification mail."});
+            await sendVerificationEmail(nodemailer, process.env, {
+                flow: "registration",
+                to: email,
+                username,
+                clientUrl,
+                token
+            });
+            return res.set("Cache-Control", "no-store")
+                .status(202)
+                .json({ message: REGISTRATION_RESPONSE_MESSAGE });
+        } catch (error) {
+            if (!(error instanceof VerificationEmailDeliveryError)) {
+                throw error;
+            }
+            return res.set("Cache-Control", "no-store")
+                .status(503)
+                .json({
+                    code: "VERIFICATION_EMAIL_DELIVERY_FAILED",
+                    message: "We couldn't send a verification email right now. Please try again later."
+                });
         }
-    })
+    }))
     app.get("/env-test", (req, res) => {
-        res.json({
-            EMAIL: process.env.EMAIL,
-            FRONTEND_URL: process.env.FRONTEND_URL,
-            NODE_ENV: process.env.NODE_ENV
-        });
+        res.json({ status: "ok" });
     });
-    app.get("/verify/:token", async(req, res)=>{
-        const token= req.params.token
-        const user= await pool.query("Select * from users where verify_token=$1", [token])
-        if(user.rows.length===0)
-            return res.redirect(`${process.env.CLIENT_URL}/verification-failed?reason=invalid_token`)
-        else
-        {
-            await pool.query("update users set verified=true, verify_token=NULL where verify_token=$1", [token])
-            res.redirect(`${process.env.CLIENT_URL}/login?verified=true`)
+    app.get("/verify/:token", (req, res) => {
+        return res.redirect(302,
+            `${clientUrl}/verify?token=${encodeURIComponent(req.params.token)}`);
+    });
+    app.post("/verify", ...rateLimits.verificationToken, asyncRoute(async(req, res) => {
+        const token = req.body?.token;
+        if (typeof token !== "string" || !/^[a-f\d]{64}$/i.test(token)) {
+            return res.status(400).json({
+                code: "VERIFICATION_TOKEN_INVALID",
+                message: "This verification link is invalid or expired."
+            });
         }
-    })
-    app.post("/login", async(req, res)=>{
-        console.log(req.body)
-        const token= crypto.randomBytes(32).toString("hex")
-        const email= req.body.email
-        const password= req.body.password
-        if(email=='' || password=='')
+        const verified = await consumeNativeVerificationToken(pool, token);
+        if (!verified) {
+            return res.status(410).json({
+                code: "VERIFICATION_TOKEN_EXPIRED",
+                message: "This verification link is invalid or expired. Request a new link."
+            });
+        }
+        return res.status(200).json({
+            message: "Email verified. You can now sign in."
+        });
+    }));
+    app.post("/login", ...rateLimits.login, asyncRoute(async(req, res)=>{
+        const email = normalizeEmail(req.body?.email)
+        const password = req.body?.password
+        if(!email || typeof password !== "string" || !password)
             return res.status(400).json({message: "Please don't leave the fields empty!"})
-        let result= await pool.query("SELECT * from users where email=$1",[email])
-        if(result.rows.length===1)
-        {
-            const user= result.rows[0]
-            const verified= user.verified
-            if(verified)
-            {
-                const isok= await bcrypt.compare(password, user.password)
-                if(isok)
-                {
-                    req.session.username= user.username
-                    req.session.userid= user.id
-                    req.session.email= email
-                    return res.status(200).json({message: "Login successffull", user: {id: user.id, username: user.username}})
+        const result = await pool.query(
+            "SELECT id, username, email, password, verified FROM users WHERE lower(btrim(email))=$1 ORDER BY id LIMIT 2",
+            [email]
+        );
+        const user = result.rows.length === 1 ? result.rows[0] : null;
+        const passwordMatches = await verifyPasswordHash(
+            password,
+            user?.password || dummyPasswordHash,
+            bcrypt.compare.bind(bcrypt)
+        );
+        if (!user || !user.verified || !passwordMatches) {
+            return res.status(401).json({
+                code: "INVALID_CREDENTIALS",
+                message: "Email or password is incorrect, or the account is not verified."
+            });
+        }
+        await establishLoginSession(req, user, "password");
+        return res.status(200).json({
+            message: "Login successful.",
+            user: { id: user.id, username: user.username }
+        });
+    }));
+    app.post("/verification/resend", ...rateLimits.verification, emailAuthGate, asyncRoute(async(req, res) => {
+        let user;
+        try {
+            user = await authenticateVerificationResend(pool, {
+                email: req.body?.email,
+                password: req.body?.password,
+                dummyPasswordHash,
+                compare: bcrypt.compare.bind(bcrypt)
+            });
+        } catch (error) {
+            logVerificationOperationFailure("resend", "resend-eligibility", error);
+            return res.set("Cache-Control", "no-store")
+                .status(503)
+                .json({
+                    code: "VERIFICATION_REQUEST_FAILED",
+                    message: "The verification request could not be completed. Please try again later."
+                });
+        }
+        if (user) {
+            const token = crypto.randomBytes(32).toString("hex");
+            let tokenRotated;
+            try {
+                tokenRotated = await deliverThenRotateNativeVerificationToken(
+                    pool,
+                    user.id,
+                    token,
+                    new Date(Date.now() + VERIFICATION_TOKEN_TTL_MS),
+                    () => sendVerificationEmail(nodemailer, process.env, {
+                        flow: "resend",
+                        to: user.email,
+                        username: user.username,
+                        clientUrl,
+                        token
+                    })
+                );
+            } catch (error) {
+                if (error instanceof VerificationEmailDeliveryError) {
+                    return res.set("Cache-Control", "no-store")
+                        .status(503)
+                        .json({
+                            code: "VERIFICATION_EMAIL_DELIVERY_FAILED",
+                            message: "We couldn't send a verification email right now. Please try again later."
+                        });
                 }
-                else
-                {
-                    return res.status(401).json({message: "Wrong Password"})
-                }
-            }
-            else
-            {
-                try {
-                    await pool.query("UPDATE users SET verify_token = $1 WHERE email = $2", [token, email]);
-
-                    let transporter = nodemailer.createTransport({
-                        service: 'gmail',
-                        auth: {
-                            user: process.env.EMAIL,
-                            pass: process.env.EMAIL_PASS
-                        }
+                logVerificationOperationFailure("resend", "resend-token-rotation", error);
+                return res.set("Cache-Control", "no-store")
+                    .status(503)
+                    .json({
+                        code: "VERIFICATION_REQUEST_FAILED",
+                        message: "The verification request could not be completed. Please try again later."
                     });
-                    const verifyinglink = `https://intelliaccess.onrender.com/verify/${token}`;
-                    let mailOptions = {
-                        from: process.env.EMAIL,
-                        to: email,
-                        subject: 'Intelliaccess Account Verification',
-                        html:  `<p>Hello ${user.username},</p>
-                                <p>Please verify your email by clicking the link below:</p>
-                                <a href="${verifyinglink}">Verify Email</a>`
-                    };
-                    await transporter.sendMail(mailOptions);
-                    return res.status(403).json({ message: "Please verify your email before logging in. A new verification link has been sent to your email." });
-                } catch (err) {
-                    console.error("Error during login for unverified user:", err);
-                    return res.status(500).json({ error: "An error occurred. Please try again." });
-                }
             }
+            if (!tokenRotated) {
+                console.info(
+                    "[IntelliAccess] Verification resend completed without token rotation; the account is no longer pending."
+                );
+            }
+        } else {
+            console.info(
+                "[IntelliAccess] Verification resend skipped; credentials or account status were not eligible."
+            );
         }
-        else
-        {
-            return res.status(404).json({message: "No such user, Register first"})
-        }
-    })
-    app.post("/url_input", async(req, res)=>{
-        try{
-            console.log(req.body)
-            const url= req.body.url
-            if(url==undefined || url==null || url.trim()=='' || url.trim()=="")
-                return res.status(400).json({message: "Please don't leave the URL Field empty!", status_code: 400})
-            const start= Date.now()
-            const response= await fetch(url)
-            const end= Date.now()
+        return res.set("Cache-Control", "no-store")
+            .status(202)
+            .json({ message: VERIFICATION_RESEND_RESPONSE_MESSAGE });
+    }));
+    app.post("/url_input", ...rateLimits.urlSubmission, newScansGate, async(req, res)=>{
+        try {
+            const identity = sessionAuthFailure(req, res);
+            if (!identity) {
+                return;
+            }
+            const inputUrl = req.body?.url;
+            if (typeof inputUrl !== "string" || !inputUrl.trim()) {
+                return res.status(400).json({
+                    code: "URL_REQUIRED",
+                    message: "Please enter a website URL.",
+                    status_code: 400
+                });
+            }
+
+            let parsedUrl;
+            try {
+                parsedUrl = normalizeHttpUrl(inputUrl);
+            } catch (error) {
+                if (!(error instanceof UrlSecurityError)) {
+                    throw error;
+                }
+                return res.status(error.status).json({
+                    code: error.code,
+                    message: error.message,
+                    status_code: error.status
+                });
+            }
+
+            const url = parsedUrl.toString();
+            const start = Date.now();
+            let response;
+            try {
+                response = await fetchPublicUrl(url, { timeoutMs: 15000 });
+            } catch (error) {
+                if (error.code === "URL_FETCH_TIMEOUT") {
+                    return res.status(504).json({
+                        code: "TARGET_TIMEOUT",
+                        message: "The target website did not respond within 15 seconds."
+                    });
+                }
+                if (error instanceof UrlSecurityError) {
+                    return res.status(error.status).json({
+                        code: error.code,
+                        message: error.message
+                    });
+                }
+                console.error("Target website request failed:", error);
+                return res.status(502).json({
+                    code: "TARGET_UNREACHABLE",
+                    message: "The target website could not be reached."
+                });
+            }
+            const end = Date.now();
             const useragent= req.headers['user-agent']
             const parser= new UAParser(useragent)
             const ua= parser.getResult()
-            const status_code= response.status
-            const user_id= req.session.userid
+            const status_code= response.statusCode
+            const user_id= getAuditOwnerId(identity)
             const scan_duration= end-start
             const device_type= ua.device.type || "desktop"
             const browser= ua.browser.name || "Unknown browser"
@@ -217,6 +407,13 @@ async function startserver() {
             console.log(`Audit URL is ${audit.url}`)
             req.session.url= audit.url
             req.session.audit_id= audit.id
+            if (identity.kind === "guest") {
+                const guestAuditIds = Array.isArray(req.session.guestAuditIds)
+                    ? req.session.guestAuditIds.map(String)
+                    : [];
+                guestAuditIds.push(String(audit.id));
+                req.session.guestAuditIds = [...new Set(guestAuditIds)];
+            }
             req.session.save((err) => {
                 if(err)
                 {
@@ -226,62 +423,42 @@ async function startserver() {
                 res.status(200).json({ message: "Audit created successfully!!", status_code: 200, url: req.session.url, audit_id: req.session.audit_id });
             });
         }
-        catch(error)
-        {
-            console.error(error)
-            res.status(500).json({error: "Internal Server Error!"})
+        catch(error) {
+            console.error("Failed to create audit history entry:", error);
+            res.status(500).json({
+                code: "AUDIT_CREATE_FAILED",
+                message: "The audit request could not be saved."
+            });
         }
     })
-    app.post("/analytics", async(req, res)=>{
-        console.log(req.body)
-        const url= req.body.url
-        const audit_id= req.body.audit_id
-        const reportpath= path.join(process.cwd(), "server", 'accessibility_report.json')
-        if(!fs.existsSync(reportpath))
-            return res.status(404).json({error: "Accessibility Report File Not found, Please run Accessibility Test first!"})
-        const report = JSON.parse(fs.readFileSync(reportpath, "utf-8"));
-
-        for (const pageData of report)
-        {
-            const pageUrl = pageData.page;
-
-            for (const violation of pageData.violations)
-            {
-                for (const node of violation.nodes)
-                {
-
-                    await pool.query(
-                        `
-                        INSERT INTO audit_results
-                        (
-                            audit_id,
-                            page_url,
-                            wcag_rule,
-                            severity,
-                            description,
-                            html_snippet,
-                            css_target,
-                            failure_summary,
-                            help_url
-                        )
-                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                        `,
-                        [
-                            audit_id,
-                            pageUrl,
-                            violation.id,
-                            violation.impact,
-                            violation.description,
-                            node.html,
-                            node.target?.join(", "),
-                            node.failureSummary,
-                            violation.helpUrl
-                        ]
-                    );
-                }
+    app.post("/analytics", ...rateLimits.persist, async(req, res)=>{
+        const audit_id = req.body?.audit_id;
+        try {
+            const access = await authorizeAudit(pool, req, audit_id);
+            if (!access.allowed) {
+                return res.status(access.status).json({
+                    code: access.code,
+                    message: access.message
+                });
             }
+            const report = await loadAuditReport(pool, access.audit.id);
+            if (!report) {
+                return res.status(404).json({
+                    code: "AUDIT_REPORT_NOT_FOUND",
+                    message: "The accessibility report is unavailable. Run the scan again."
+                });
+            }
+
+            return res.status(200).json({
+                message: `Accessibility results were saved for ${access.audit.url}.`
+            });
+        } catch (error) {
+            console.error("Failed to persist accessibility results:", error);
+            return res.status(500).json({
+                code: "ANALYTICS_PERSIST_FAILED",
+                message: "Accessibility results could not be saved."
+            });
         }
-        res.status(200).json({message: `Accessibility Results inserted successfully in audit_results for ${url}!`, reportpath: reportpath})
     })
     app.post("/logout", (req, res)=>{
         req.session.destroy((err)=>{
@@ -292,62 +469,317 @@ async function startserver() {
             }
             else
             {
-                res.clearCookie("connect.sid")
-                res.redirect("/login")
+                res.clearCookie("connect.sid", {
+                    path: "/",
+                    secure: isProduction,
+                    sameSite: isProduction ? "none" : "lax"
+                });
+                res.status(204).end();
             }
         })
     })
-    app.get("/analytics_back", async(req, res)=>{
-        console.log("Session object:", req.session);
-        console.log("Session ID cookie:", req.cookies);
-        console.log("Starting accessibility test on:", req.query.url)
-        try{
-            await accessibilityTest(req.query.url);
-            console.log("Accessibility test complete");
-            res.json({ url: req.query.url });
-        } 
-        catch(err){
-            console.error("Accessibility test failed:", err);
-            res.status(500).json({ message: "Accessibility test failed" });
+    app.get(
+        "/analytics_back",
+        methodNotAllowed("POST", "Start an accessibility scan with POST /analytics_back.")
+    );
+    app.post("/analytics_back", ...rateLimits.scan, asyncRoute(async(req, res)=>{
+        const auditId = req.body?.audit_id || req.session?.audit_id;
+        const access = await authorizeAudit(pool, req, auditId);
+        if (!access.allowed) {
+            return res.status(access.status).json({
+                code: access.code,
+                message: access.message
+            });
         }
-    })
-    app.get("/auth/google", passport.authenticate("google", {scope: ["email", "profile"]}))
-    app.get("/auth/callback/google", passport.authenticate("google", { failureRedirect: "/login" }),
-        (req, res) => {
-            req.session.username = req.user.displayname;
-            req.session.userid = req.user.id;
-            res.redirect(`${process.env.CLIENT_URL}/url_input?username=${req.user.displayname}`);
+        const url = access.audit.url;
+        const existingReport = await loadAuditReport(pool, access.audit.id);
+        if (existingReport) {
+            return res.json({ url, audit_id: access.audit.id });
         }
-    )
-    app.get("/urlinput", (req, res)=>{
-        console.log(req.session); 
-        console.log(req.session.username)
-        if(req.session)
-            res.json({username: req.session.username})
-        else    
-            res.status(440).json({message: "User is not logged in"})
-    })
-    app.get("/analytics_data", async(req, res) => {
-
-        const url = req.query.url;
-        const audit_id = req.query.audit_id;
-        const reportpath = req.query.reportpath;
-
-        if (!url)
-        {
-            return res.status(400).json({
-                message: "No URL in session!!"
+        if (!deploymentFeatures.newScansEnabled) {
+            return sendFeatureUnavailable(res, "newScansEnabled");
+        }
+        if (scanInProgress) {
+            res.set("Retry-After", "10");
+            return res.status(429).json({
+                code: "SCAN_BUSY",
+                message: "Another accessibility scan is running. Please retry manually.",
+                retryAfterSeconds: 10
             });
         }
 
+        scanInProgress = true;
+        try {
+            const report = await accessibilityTest(url);
+            try {
+                await storeAuditReport(pool, access.audit.id, report);
+            } catch (error) {
+                if (error instanceof AuditReportConflictError) {
+                    return res.status(409).json({
+                        code: "AUDIT_RESULTS_CONFLICT",
+                        message: error.message
+                    });
+                }
+                if (error instanceof AuditReportTooLargeError) {
+                    return res.status(413).json({
+                        code: "AUDIT_REPORT_TOO_LARGE",
+                        message: "The accessibility report exceeds the storage limit. Try scanning fewer or smaller pages."
+                    });
+                }
+                console.error("Failed to persist accessibility report:", error);
+                return res.status(500).json({
+                    code: "AUDIT_REPORT_PERSIST_FAILED",
+                    message: "The scan completed, but its report could not be saved."
+                });
+            }
+            return res.json({ url, audit_id: access.audit.id });
+        } catch (error) {
+            console.error("Accessibility scan failed:", error);
+            if (error instanceof ScannerConfigurationError) {
+                return res.status(error.status).json({
+                    code: error.code,
+                    message: error.message
+                });
+            }
+            if (error instanceof UrlSecurityError) {
+                return res.status(error.status).json({
+                    code: error.code,
+                    message: error.message
+                });
+            }
+            const timedOut = error.name === "TimeoutError" || /timeout/i.test(error.message || "");
+            return res.status(timedOut ? 504 : 502).json({
+                code: timedOut ? "ACCESSIBILITY_SCAN_TIMEOUT" : "ACCESSIBILITY_SCAN_FAILED",
+                message: timedOut
+                    ? "The target took too long to scan. Please try a smaller or faster website."
+                    : "The accessibility scan could not be completed."
+            });
+        } finally {
+            scanInProgress = false;
+        }
+    }))
+    const googleOAuthEnabled = Boolean(
+        process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+    );
+    const beginGoogleOAuth = (req, res, next, intent, userId = null) => {
+        if (!googleOAuthEnabled) {
+            return res.status(503).json({
+                code: "GOOGLE_OAUTH_UNAVAILABLE",
+                message: "Google sign-in is not configured."
+            });
+        }
+        const state = issueOAuthState(req, intent, userId);
+        req.session.save((error) => {
+            if (error) {
+                console.error("Could not save OAuth state:", error);
+                return res.status(500).json({ message: "Google sign-in could not be started." });
+            }
+            return passport.authenticate("google", {
+                scope: ["email", "profile"],
+                state
+            })(req, res, next);
+        });
+    };
+
+    app.get("/auth/google", rateLimits.oauth, (req, res, next) => {
+        beginGoogleOAuth(req, res, next, "login");
+    });
+
+    app.post("/auth/link/reauth", ...rateLimits.reauthentication, asyncRoute(async(req, res) => {
+        const identity = sessionAuthFailure(req, res);
+        if (!identity) {
+            return;
+        }
+        if (identity.kind !== "authenticated" || req.session.authMethod !== "password") {
+            return res.status(403).json({
+                code: "NATIVE_REAUTH_REQUIRED",
+                message: "Sign in with your password before linking a Google account."
+            });
+        }
+        const password = req.body?.password;
+        if (typeof password !== "string" || !password) {
+            return res.status(400).json({ message: "Enter your current password to continue." });
+        }
+        const result = await pool.query(
+            "SELECT password, verified FROM users WHERE id = $1 LIMIT 1",
+            [identity.userId]
+        );
+        const user = result.rows[0];
+        if (!user || !user.verified
+            || !(await verifyPasswordHash(password, user.password, bcrypt.compare.bind(bcrypt)))) {
+            return res.status(401).json({
+                code: "REAUTHENTICATION_FAILED",
+                message: "The current password could not be verified."
+            });
+        }
+        const linkToken = crypto.randomBytes(32).toString("hex");
+        req.session.linkReauthAt = Date.now();
+        req.session.linkIntentTokenHash = crypto.createHash("sha256").update(linkToken).digest("hex");
+        await saveSession(req);
+        return res.set("Cache-Control", "no-store").status(200).json({ linkToken });
+    }));
+
+    app.post("/auth/google/link", rateLimits.oauth, (req, res, next) => {
+        const identity = sessionAuthFailure(req, res);
+        if (!identity) {
+            return;
+        }
+        const reauthenticatedAt = req.session.linkReauthAt;
+        const reauthIsRecent = Number.isFinite(reauthenticatedAt)
+            && Date.now() >= reauthenticatedAt
+            && Date.now() - reauthenticatedAt <= 5 * 60 * 1000;
+        if (identity.kind !== "authenticated"
+            || req.session.authMethod !== "password"
+            || !reauthIsRecent) {
+            return res.status(403).json({
+                code: "RECENT_REAUTHENTICATION_REQUIRED",
+                message: "Verify your password again before linking Google."
+            });
+        }
+        const linkToken = req.body?.linkToken;
+        const expectedHash = Buffer.from(req.session.linkIntentTokenHash || "", "hex");
+        const suppliedHash = typeof linkToken === "string"
+            ? crypto.createHash("sha256").update(linkToken).digest()
+            : Buffer.alloc(0);
+        if (expectedHash.length !== suppliedHash.length
+            || !crypto.timingSafeEqual(expectedHash, suppliedHash)) {
+            return res.status(403).json({
+                code: "LINK_INTENT_INVALID",
+                message: "Start Google linking again after verifying your password."
+            });
+        }
+        delete req.session.linkIntentTokenHash;
+        return beginGoogleOAuth(req, res, next, "link", identity.userId);
+    });
+
+    app.get("/auth/callback/google", (req, res, next) => {
+        const pendingFlow = req.session?.oauthFlow;
+        passport.authenticate("google", { session: false }, (authError, googleIdentity) => {
+            const flow = consumeOAuthState(req, req.query?.state);
+            const target = flow?.intent === "link" || pendingFlow?.intent === "link"
+                ? (code) => `${clientUrl}/url_input?google_link=${encodeURIComponent(code)}`
+                : (code) => `${clientUrl}/login?oauth=${encodeURIComponent(code)}`;
+            const finishFailure = (code) => {
+                if (!req.session) {
+                    return res.redirect(target(code));
+                }
+                req.session.save((error) => {
+                    if (error) {
+                        console.error("Could not save OAuth failure state:", error);
+                        return next(error);
+                    }
+                    return res.redirect(target(code));
+                });
+            };
+
+            if (!flow) {
+                return finishFailure("state-invalid");
+            }
+            if (authError || !googleIdentity) {
+                if (authError) {
+                    console.error("Google OAuth callback failed:", authError.message);
+                }
+                return finishFailure(
+                    authError?.code === "GOOGLE_EMAIL_UNVERIFIED" ? "unverified-email" : "failed"
+                );
+            }
+
+            const completeOAuth = async () => {
+                if (flow.intent === "link") {
+                    const sessionIdentity = getSessionIdentity(req);
+                    const recentReauthentication = Number.isFinite(flow.reauthenticatedAt)
+                        && flow.createdAt >= flow.reauthenticatedAt
+                        && flow.createdAt - flow.reauthenticatedAt <= 5 * 60 * 1000
+                        && Date.now() - flow.reauthenticatedAt <= 5 * 60 * 1000;
+                    if (sessionIdentity.kind !== "authenticated"
+                        || req.session.authMethod !== "password"
+                        || sessionIdentity.userId !== flow.userId
+                        || !recentReauthentication) {
+                        return finishFailure("reauth-required");
+                    }
+                    await linkGoogleAccount(pool, sessionIdentity.userId, googleIdentity);
+                    await saveSession(req);
+                    return res.redirect(target("success"));
+                }
+
+                const user = await resolveGoogleAccount(pool, googleIdentity);
+                await establishLoginSession(req, user, "google");
+                return res.redirect(`${clientUrl}/url_input`);
+            };
+
+            completeOAuth().catch((error) => {
+                if (error instanceof AccountServiceError) {
+                    console.warn("Google account flow was rejected:", error.code);
+                    const code = error.code === "GOOGLE_EMAIL_UNVERIFIED"
+                        ? "unverified-email"
+                        : error.code === "GOOGLE_LINK_REQUIRED"
+                            ? "link-required"
+                            : error.code.includes("LINK") || error.code.includes("IDENTITY")
+                                ? "conflict"
+                                : "failed";
+                    return finishFailure(code);
+                }
+                console.error("Google account flow failed:", error);
+                return next(error);
+            });
+        })(req, res, next);
+    });
+
+    app.get("/urlinput", (req, res)=>{
+        const identity = sessionAuthFailure(req, res);
+        if (!identity) {
+            return;
+        }
+        res.json({
+            username: identity.kind === "authenticated" ? identity.user.username : null,
+            authenticated: identity.kind === "authenticated",
+            authMethod: identity.kind === "authenticated" ? req.session.authMethod : "guest",
+            googleLinked: identity.kind === "authenticated" && Boolean(identity.user.google_id)
+        });
+    })
+    app.get("/audit_access", asyncRoute(async(req, res) => {
+        const access = await authorizeAudit(pool, req, req.query.audit_id);
+        if (!access.allowed) {
+            return res.status(access.status).json({
+                code: access.code,
+                message: access.message
+            });
+        }
+        return res.status(204).end();
+    }));
+    app.get("/analytics_data", async(req, res) => {
+        const url = req.query.url;
+        const audit_id = req.query.audit_id;
         try
         {
+            const access = await authorizeAudit(pool, req, audit_id);
+            if (!access.allowed) {
+                return res.status(access.status).json({
+                    code: access.code,
+                    message: access.message
+                });
+            }
+            if (url && url !== access.audit.url) {
+                return res.status(400).json({
+                    code: "AUDIT_URL_MISMATCH",
+                    message: "The audit URL does not match the saved audit."
+                });
+            }
+            const storedReport = await loadAuditReport(pool, access.audit.id);
+            if (storedReport) {
+                return res.status(200).json({
+                    audit: toAnalyticsReport(storedReport.report)
+                });
+            }
 
             const result = await pool.query(
-                "SELECT * FROM audit_results WHERE audit_id=$1 ORDER BY id ASC",
-                [audit_id]
+                `SELECT id, audit_id, url AS page_url, wcag_rule, severity, description,
+                        html_snippet, css_target, failure_summary, help_url
+                 FROM audit_results
+                 WHERE audit_id = $1
+                 ORDER BY id ASC`,
+                [access.audit.id]
             );
-
             const rows = result.rows;
 
             // =========================================
@@ -394,34 +826,77 @@ async function startserver() {
                 }, {})
             );
 
-            // =========================================
-            // AI FIXES
-            // =========================================
-
-            const aifixes = await getaccess_fixes(reportpath);
-
-            // =========================================
-            // RESPONSE
-            // =========================================
-
-            res.status(200).json({
-                audit: groupedAudit,
-                fixes: aifixes
-            });
+            return res.status(200).json({ audit: groupedAudit });
 
         }
         catch(err)
         {
-            console.error(err);
+            console.error("Failed to load analytics data:", err);
 
             res.status(500).json({
-                error: "Failed to fetch analytics data"
+                code: "ANALYTICS_DATA_FAILED",
+                message: "Analytics data could not be loaded."
             });
         }
+    });
+    app.post("/analytics/recommendations", ...rateLimits.ai, asyncRoute(async(req, res) => {
+        const access = await authorizeAudit(pool, req, req.body?.audit_id);
+        if (!access.allowed) {
+            return res.status(access.status).json({
+                code: access.code,
+                message: access.message
+            });
+        }
+
+        const report = await loadAuditReport(pool, access.audit.id);
+        if (!report) {
+            return res.status(404).json({
+                code: "AUDIT_REPORT_NOT_FOUND",
+                message: "The accessibility report is unavailable."
+            });
+        }
+
+        try {
+            const fixes = await getCachedRecommendations(
+                pool,
+                access.audit.id,
+                getaccess_fixes,
+                AI_RECOMMENDATION_MODEL
+            );
+            if (fixes === null) {
+                return res.status(404).json({
+                    code: "AUDIT_REPORT_NOT_FOUND",
+                    message: "The accessibility report is unavailable."
+                });
+            }
+            return res.status(200).json({ fixes });
+        } catch (error) {
+            console.error("AI accessibility recommendations failed:", error);
+            return res.status(503).json({
+                code: "AI_RECOMMENDATIONS_UNAVAILABLE",
+                message: "Accessibility results are available, but AI recommendations could not be generated."
+            });
+        }
+    }));
+    app.use((error, req, res, next) => {
+        if (error.status === 403 && error.message === "Origin is not allowed by CORS.") {
+            return res.status(403).json({ code: "CORS_ORIGIN_REJECTED", message: error.message });
+        }
+        console.error("Unhandled request error:", error);
+        if (res.headersSent) {
+            return next(error);
+        }
+        return res.status(500).json({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "The server could not complete the request."
+        });
     });
     app.listen(port, ()=>{
         console.log(`Server listening on port ${port}`)
     })
 }
 
-startserver()
+startserver().catch((error) => {
+    console.error("Server startup failed:", error);
+    process.exit(1);
+});

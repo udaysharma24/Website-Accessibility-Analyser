@@ -1,22 +1,14 @@
 "use client"
 import { Suspense } from "react"
-import VantaBirds from "@/components/VantaBirds"
-import { useSearchParams } from 'next/navigation';
-
-function UrlInputContent() {
-    const searchParams = useSearchParams();
-    const username = searchParams.get('username');
-    return(
-        <main className="">
-            <VantaBirds username={username} />
-        </main>
-    )
-}
+import VantaNetBackground from "@/components/VantaNetBackground"
+import UrlInputForm from "@/components/UrlInputForm"
 
 export default function Url_input() {
     return (
-        <Suspense>
-            <UrlInputContent />
-        </Suspense>
-    )
+        <VantaNetBackground>
+            <Suspense fallback={<div role="status">Loading your session…</div>}>
+                <UrlInputForm />
+            </Suspense>
+        </VantaNetBackground>
+    );
 }

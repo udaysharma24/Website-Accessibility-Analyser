@@ -4,9 +4,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Doughnut } from "react-chartjs-2";
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from "chart.js";
 import { Poppins } from "next/font/google";
+import Image from "next/image";
 import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon } from "lucide-react";
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import PrintReport from "@/components/PrintReport";
+import { API_URL, fetchJson } from "@/lib/api";
 
 const poppins = Poppins({
   subsets: ['latin'],
@@ -16,7 +18,6 @@ const poppins = Poppins({
 ChartJS.register(ArcElement, Tooltip, Legend);
 
 function AnalyticsContent() {
-  let count = 0;
   const [critical, setcritical] = useState(0);
   const [serious, setserious] = useState(0);
   const [moderate, setmoderate] = useState(0);
@@ -43,14 +44,33 @@ function AnalyticsContent() {
   const [loading, setloading] = useState(true);
   const [score, setscore] = useState(0);
   const [fixesdata, setfixesdata] = useState(null);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [errorAction, setErrorAction] = useState({ href: "/url_input", label: "Start a new audit" });
+  const [warningMessage, setWarningMessage] = useState("");
   const scanstarted = useRef(false);
+  const router = useRouter();
   const searchParams = useSearchParams();
   const [url, seturl] = useState("");
-  const [audit_id, setaudit_id] = useState(0)
+  const [generatedAt, setGeneratedAt] = useState("");
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setGeneratedAt(new Date().toLocaleString());
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   async function handlelogout() {
-    await fetch("/logout", { method: "POST" });
-    window.location.href = "/login";
+    try {
+      await fetchJson(`${API_URL}/logout`, {
+        method: "POST",
+        credentials: "include"
+      });
+    } catch (error) {
+      console.error("Logout request failed:", error);
+      window.alert(error.message);
+    }
+    router.push("/login");
   }
 
   useEffect(() => {
@@ -59,123 +79,138 @@ function AnalyticsContent() {
       let prev2 = 0;
       let prev3 = 0;
       let prev4 = 0;
-      let totalScore = 0
+      let totalScore = 0;
       const urlParam = searchParams.get('url');
+      const audit_id_param = searchParams.get('audit_id');
       const savedurl = sessionStorage.getItem("auditurl");
+      const savedAuditId = sessionStorage.getItem("auditId");
       const savedScore = sessionStorage.getItem("auditScore");
       const savedCounts = sessionStorage.getItem("auditCounts");
       const savedAudit = sessionStorage.getItem("auditTable");
       const savedFixes = sessionStorage.getItem("auditFixes");
 
-      // Only use sessionStorage if the cached URL matches the current URL parameter.
-      if (savedScore && savedCounts && savedurl === urlParam) {
-        setscore(Number(savedScore));
-        seturl(savedurl);
-        const counts = JSON.parse(savedCounts);
-        setcritical(counts.critical);
-        setserious(counts.serious);
-        setmoderate(counts.moderate);
-        setminor(counts.minor);
-        setaudit(JSON.parse(savedAudit));
-        setfixesdata(JSON.parse(savedFixes));
-        setloading(false);
-        return;
-      }
       if (scanstarted.current) return;
       scanstarted.current = true;
       setloading(true);
-      console.log(`urlParam is ${urlParam}`)
-      seturl(urlParam);
-      const audit_id_param = searchParams.get('audit_id')
-      console.log(`audit_id_param is ${audit_id_param}`)
-      setaudit_id(audit_id_param)
-      const response1 = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/analytics_back?url=${encodeURIComponent(urlParam)}`, {
-        method: "GET",
-        credentials: "include"
-      });
-      const data1= await response1.json();
+      setErrorMessage("");
+      setWarningMessage("");
+      setErrorAction({ href: "/url_input", label: "Start a new audit" });
 
-      const report = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/analytics`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: urlParam, audit_id: audit_id_param }),
-        credentials: "include"
-      });
-      const reportdata= await report.json();
-      console.log(`Message from server.js is: ${reportdata.message}`)
-      const response2 = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/analytics_data?url=${urlParam}&audit_id=${audit_id_param}&reportpath=${reportdata.reportpath}`, { credentials: "include" });
-      const data2 = await response2.json();
-      if (!data2?.audit) {
+      try {
+        if (!urlParam || !audit_id_param) {
+          throw new Error("The audit URL or audit ID is missing. Return to the URL form and submit the site again.");
+        }
 
-        console.error("Audit data missing:", data2);
+        seturl(urlParam);
 
-        alert("Accessibility scan failed. Please try again.");
+        if (savedScore && savedCounts && savedurl === urlParam && savedAuditId === audit_id_param) {
+          await fetchJson(`${API_URL}/audit_access?${new URLSearchParams({ audit_id: audit_id_param })}`, {
+            credentials: "include"
+          });
+          const counts = JSON.parse(savedCounts);
+          setscore(Number(savedScore));
+          seturl(savedurl);
+          setcritical(counts.critical);
+          setserious(counts.serious);
+          setmoderate(counts.moderate);
+          setminor(counts.minor);
+          setaudit(JSON.parse(savedAudit));
+          setfixesdata(JSON.parse(savedFixes));
+          return;
+        }
 
-        return;
-      }
-      console.log(`data2 from /analytics_data is ${data2}`)
-      setfixesdata(data2.fixes);
-      setcritical(0);
-      setserious(0);
-      setmoderate(0);
-      setminor(0);
-      let totalPages = data2.audit.length;
-      const auditData = data2.audit;
-      const groupedAudit = data2.audit;
-      console.log(groupedAudit);
-      setaudit(groupedAudit);
-      groupedAudit.forEach((pageData) => {
-
-        let pagePenalty = 0;
-
-        pageData.violations.forEach((v) => {
-
-          if(v.impact === "critical") {
-            pagePenalty += 0.8;
-            prev1++;
-          }
-
-          else if(v.impact === "serious") {
-            pagePenalty += 0.4;
-            prev2++;
-          }
-
-          else if(v.impact === "moderate") {
-            pagePenalty += 0.15;
-            prev3++;
-          }
-
-          else if(v.impact === "minor") {
-            pagePenalty += 0.05;
-            prev4++;
-          }
-
+        await fetchJson(`${API_URL}/analytics_back`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audit_id: audit_id_param }),
+          credentials: "include"
         });
 
-        const pageScore = Math.max(
-          1,
-          Number((100 - pagePenalty).toFixed(1))
+        await fetchJson(`${API_URL}/analytics`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: urlParam, audit_id: audit_id_param }),
+          credentials: "include"
+        });
+
+        const data2 = await fetchJson(
+          `${API_URL}/analytics_data?${new URLSearchParams({ url: urlParam, audit_id: audit_id_param })}`,
+          { credentials: "include" }
         );
+        if (!Array.isArray(data2.audit)) {
+          throw new Error("The backend did not return audit results.");
+        }
 
-        totalScore += pageScore;
+        const groupedAudit = data2.audit;
+        let recommendations = { fixes: [], warnings: [] };
+        try {
+          recommendations = await fetchJson(`${API_URL}/analytics/recommendations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ audit_id: audit_id_param }),
+            credentials: "include"
+          });
+        } catch (error) {
+          console.warn("AI recommendations are unavailable:", error);
+          recommendations.warnings = [
+            "Accessibility results are available, but AI recommendations could not be loaded."
+          ];
+        }
+        setfixesdata(recommendations.fixes || []);
+        setWarningMessage([
+          ...(data2.warnings || []),
+          ...(recommendations.warnings || [])
+        ].join(" "));
+        setcritical(0);
+        setserious(0);
+        setmoderate(0);
+        setminor(0);
+        setaudit(groupedAudit);
+        groupedAudit.forEach((pageData) => {
+          let pagePenalty = 0;
+          pageData.violations.forEach((violation) => {
+            if (violation.impact === "critical") {
+              pagePenalty += 0.8;
+              prev1++;
+            } else if (violation.impact === "serious") {
+              pagePenalty += 0.4;
+              prev2++;
+            } else if (violation.impact === "moderate") {
+              pagePenalty += 0.15;
+              prev3++;
+            } else if (violation.impact === "minor") {
+              pagePenalty += 0.05;
+              prev4++;
+            }
+          });
+          totalScore += Math.max(1, Number((100 - pagePenalty).toFixed(1)));
+        });
 
-      });
-
-      const overallScore = Number((totalScore / groupedAudit.length).toFixed(1));
-      setscore(overallScore);
-      setcritical(prev1);
-      setserious(prev2);
-      setmoderate(prev3);
-      setminor(prev4);
-      sessionStorage.setItem("auditurl", urlParam);
-      sessionStorage.setItem("auditScore", overallScore);
-      sessionStorage.setItem("auditCounts", JSON.stringify({
-        critical: prev1, serious: prev2, moderate: prev3, minor: prev4
-      }));
-      console.log(`prev1=${prev1}, prev2=${prev2}, prev3=${prev3}, prev4=${prev4}`)
-      sessionStorage.setItem("auditTable", JSON.stringify(groupedAudit));
-      sessionStorage.setItem("auditFixes", JSON.stringify(data2.fixes));
-      setloading(false);
+        const overallScore = groupedAudit.length
+          ? Number((totalScore / groupedAudit.length).toFixed(1))
+          : 100;
+        setscore(overallScore);
+        setcritical(prev1);
+        setserious(prev2);
+        setmoderate(prev3);
+        setminor(prev4);
+        sessionStorage.setItem("auditurl", urlParam);
+        sessionStorage.setItem("auditId", audit_id_param);
+        sessionStorage.setItem("auditScore", overallScore);
+        sessionStorage.setItem("auditCounts", JSON.stringify({
+          critical: prev1, serious: prev2, moderate: prev3, minor: prev4
+        }));
+        sessionStorage.setItem("auditTable", JSON.stringify(groupedAudit));
+        sessionStorage.setItem("auditFixes", JSON.stringify(recommendations.fixes || []));
+      } catch (error) {
+        console.error("Accessibility analytics flow failed:", error);
+        setErrorMessage(error.message);
+        if (error.status === 401) {
+          setErrorAction({ href: "/login", label: "Sign in again" });
+        }
+      } finally {
+        setloading(false);
+      }
     }
     fullAuditFlow();
   }, [scanstarted, searchParams]);
@@ -196,7 +231,7 @@ function AnalyticsContent() {
     <div className="relative w-full">
       <div id="report" className={`${poppins.className} min-h-screen relative print:hidden mb-4`}>
         <div className="flex items-center justify-between px-4 sm:px-8 py-4">
-          <img className="h-12 sm:h-16" src="/IAlogo.png" alt="logo" />
+          <Image unoptimized width={407} height={166} className="h-12 sm:h-16" src="/IAlogo.png" alt="logo" />
           <button
             onClick={handlelogout}
             className="flex items-center gap-2 px-3 sm:px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 cursor-pointer print:hidden text-sm sm:text-base"
@@ -210,8 +245,25 @@ function AnalyticsContent() {
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-white bg-opacity-80 z-50 px-4">
             <div className="animate-spin rounded-full h-12 w-12 sm:h-16 sm:w-16 border-t-4 border-blue-500 border-solid"></div>
             <p className="mt-3 text-gray-700 font-medium text-center text-base sm:text-lg">
-              ⏳ This usually takes 30–35 seconds...
+              ⏳ A scan can take up to 90 seconds, depending on the target website...
             </p>
+          </div>
+        )}
+        {errorMessage && (
+          <div role="alert" className="mx-auto my-6 max-w-3xl rounded-lg border border-red-300 bg-red-50 p-4 text-red-800">
+            <p className="font-semibold">The audit could not be completed.</p>
+            <p className="mt-1">{errorMessage}</p>
+            <a
+              href={errorAction.href}
+              className="mt-3 inline-block rounded bg-red-700 px-4 py-2 text-white hover:bg-red-800"
+            >
+              {errorAction.label}
+            </a>
+          </div>
+        )}
+        {warningMessage && (
+          <div role="status" className="mx-auto my-6 max-w-3xl rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-900">
+            {warningMessage}
           </div>
         )}
         {/* PRINT-ONLY PROFESSIONAL REPORT HEADER */}
@@ -231,7 +283,7 @@ function AnalyticsContent() {
           </p>
 
           <p className="mt-2 text-sm text-gray-500">
-            Generated on {new Date().toLocaleString()}
+            Generated on {generatedAt}
           </p>
 
         </div>
@@ -452,6 +504,7 @@ function AnalyticsContent() {
       minor={minor}
       audit={audit}
       fixesdata={fixesdata}
+      generatedAt={generatedAt}
     />
 
     </div>
