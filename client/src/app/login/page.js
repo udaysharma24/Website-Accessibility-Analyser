@@ -12,12 +12,52 @@ const poppins = Poppins({
   weight: ["400"],
 })
 
+const INVALID_CREDENTIALS_MESSAGE =
+  "Email or password is incorrect, or your account has not been verified."
+const CSRF_FAILURE_CODES = new Set([
+  "CSRF_TOKEN_REQUIRED",
+  "CSRF_TOKEN_INVALID",
+  "ORIGIN_REJECTED",
+])
+
+function formatRetryWait(retryAfterSeconds) {
+  if (!Number.isFinite(retryAfterSeconds)) return ""
+  const seconds = Math.max(1, Math.ceil(retryAfterSeconds))
+  const minutes = Math.ceil(seconds / 60)
+  const hours = Math.ceil(minutes / 60)
+  if (seconds < 60) return `${seconds} ${seconds === 1 ? "second" : "seconds"}`
+  if (minutes < 60) return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`
+  return `${hours} ${hours === 1 ? "hour" : "hours"}`
+}
+
+function getExpectedLoginError(error) {
+  if (error?.code === "INVALID_CREDENTIALS" || error?.status === 401) {
+    return INVALID_CREDENTIALS_MESSAGE
+  }
+  if (error?.status === 429 || error?.code === "RATE_LIMITED") {
+    const wait = formatRetryWait(error?.retryAfterSeconds)
+    const base = error?.message || "Too many sign-in attempts. Try again later."
+    return wait ? `${base} Try again in about ${wait}.` : base
+  }
+  if (CSRF_FAILURE_CODES.has(error?.code)) {
+    return "Your security session expired. Please refresh the page and try again."
+  }
+  if (error?.status === 400) {
+    return error?.message || "Please enter a valid email address and password."
+  }
+  if ([502, 503, 504].includes(error?.status)) {
+    return "Sign-in is temporarily unavailable. Please try again shortly."
+  }
+  return null
+}
+
 function LoginContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const [email, setemail] = useState("")
   const [password, setpassword] = useState("")
   const [loginError, setLoginError] = useState("")
+  const [submitting, setSubmitting] = useState(false)
   const oauthStatus = searchParams.get("oauth")
   const oauthMessage = oauthStatus === "link-required"
     ? "This email already belongs to an account. Sign in with your password, then use the Google linking control on the audit page."
@@ -29,6 +69,8 @@ function LoginContent() {
 
   async function handleclick(e) {
     e.preventDefault()
+    if (submitting) return
+    setSubmitting(true)
     setLoginError("")
     try {
       await fetchJson(`${API_URL}/login`, {
@@ -39,8 +81,15 @@ function LoginContent() {
       })
       router.push("/url_input")
     } catch (error) {
-      console.error("Login request failed:", error)
-      setLoginError(error.message)
+      const expectedMessage = getExpectedLoginError(error)
+      if (expectedMessage !== null) {
+        setLoginError(expectedMessage)
+      } else {
+        console.error("Login request failed:", error)
+        setLoginError(error?.message || "Sign-in could not be completed. Please try again.")
+      }
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -77,7 +126,7 @@ function LoginContent() {
           </p>
         )}
 
-        <form onSubmit={handleclick} className="w-full md:w-3/4">
+        <form onSubmit={handleclick} className="w-full md:w-3/4" aria-busy={submitting}>
           <label htmlFor="login-email" className="mb-1 block text-sm font-medium text-slate-900 sm:text-base">
             Email address
           </label>
@@ -86,9 +135,10 @@ function LoginContent() {
             type="email"
             autoComplete="email"
             required
+            disabled={submitting}
             onChange={(event) => setemail(event.target.value)}
             name="email"
-            className="mb-4 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:text-base"
+            className="mb-4 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-70 sm:text-base"
           />
 
           <label htmlFor="login-password" className="mb-1 block text-sm font-medium text-slate-900 sm:text-base">
@@ -99,9 +149,10 @@ function LoginContent() {
             type="password"
             autoComplete="current-password"
             required
+            disabled={submitting}
             onChange={(event) => setpassword(event.target.value)}
             name="password"
-            className="mb-4 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:text-base"
+            className="mb-4 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-70 sm:text-base"
           />
 
           {loginError && (
@@ -116,9 +167,10 @@ function LoginContent() {
 
           <button
             type="submit"
-            className="mb-3 w-full rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 sm:text-base"
+            disabled={submitting}
+            className="mb-3 w-full rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-wait disabled:opacity-60 sm:text-base"
           >
-            Sign In
+            {submitting ? "Signing in..." : "Sign In"}
           </button>
           <Link
             href="/verification-pending"

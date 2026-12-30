@@ -192,8 +192,19 @@ export default function UrlInputForm() {
       document.body.appendChild(form);
       form.submit();
     } catch (error) {
-      console.error('Google account linking could not be started:', error);
-      setLinkMessageOverride(error.message);
+      const expected = [400, 401, 403, 429, 502, 503, 504].includes(error?.status)
+        || [
+          'REAUTHENTICATION_FAILED',
+          'NATIVE_REAUTH_REQUIRED',
+          'RATE_LIMITED',
+          'CSRF_TOKEN_REQUIRED',
+          'CSRF_TOKEN_INVALID',
+          'ORIGIN_REJECTED',
+        ].includes(error?.code);
+      if (!expected) {
+        console.error('Google account linking could not be started:', error);
+      }
+      setLinkMessageOverride(error?.message || 'Google linking could not be started.');
       setLinking(false);
     }
   }
