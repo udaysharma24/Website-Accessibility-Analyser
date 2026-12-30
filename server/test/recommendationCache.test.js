@@ -135,6 +135,25 @@ test("generator failures preserve the saved report and do not cache failure data
     assert.deepEqual(recovered, []);
 });
 
+test("invalid and incomplete recommendations are never cached", async () => {
+    const pool = await createPoolWithReport(307);
+    await assert.rejects(
+        getCachedRecommendations(pool, 307, async () => [
+            { issue: "Missing a fix" }
+        ], model),
+        /invalid response/
+    );
+    assert.equal(pool.records.get("307").recommendations, null);
+
+    await assert.rejects(
+        getCachedRecommendations(pool, 307, async () => [
+            { issue: "Issue", fix: "x".repeat(4001) }
+        ], model),
+        /invalid response/
+    );
+    assert.equal(pool.records.get("307").recommendations, null);
+});
+
 test("recommendation generation requires an existing authorized audit report", async () => {
     const pool = new ReportPool();
 

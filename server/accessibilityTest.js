@@ -3,19 +3,84 @@ import pkg from "axe-core";
 import {
     createBrowserRequestHandler,
     createScannerLaunchOptions,
-    resolvePublicDestination
+    resolvePublicDestination,
+    validateScannerUrl
 } from "./urlSecurity.js";
 
-export default async function accessibilityTest(website) {
+const MAX_PAGES_TO_SCAN = 5;
+const MAX_DISCOVERED_LINKS_TO_INSPECT = 100;
+
+function waitForBrowserExit(browserProcess) {
+    if (!browserProcess
+        || browserProcess.exitCode !== null
+        || browserProcess.signalCode !== null) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => browserProcess.once("exit", resolve));
+}
+
+function waitForBrowserExitWithin(browserProcess, timeoutMs) {
+    let timer;
+    return Promise.race([
+        waitForBrowserExit(browserProcess).then(() => true),
+        new Promise((resolve) => {
+            timer = setTimeout(() => resolve(false), timeoutMs);
+        })
+    ]).finally(() => clearTimeout(timer));
+}
+
+export async function closeBrowserAndWait(
+    browser,
+    { closeTimeoutMs = 5000, terminateGraceMs = 1000 } = {}
+) {
+    let closeTimer;
+    const browserProcess = browser.process();
+    try {
+        await Promise.race([
+            (async () => {
+                await browser.close();
+                await waitForBrowserExit(browserProcess);
+            })(),
+            new Promise((resolve, reject) => {
+                closeTimer = setTimeout(
+                    () => reject(new Error("Puppeteer browser shutdown timed out.")),
+                    closeTimeoutMs
+                );
+            })
+        ]);
+        return;
+    } catch (closeError) {
+        if (browserProcess
+            && browserProcess.exitCode === null
+            && browserProcess.signalCode === null) {
+            browserProcess.kill("SIGTERM");
+            const exited = await waitForBrowserExitWithin(browserProcess, terminateGraceMs);
+            if (!exited) {
+                browserProcess.kill("SIGKILL");
+                await waitForBrowserExit(browserProcess);
+            }
+        }
+        throw closeError;
+    } finally {
+        clearTimeout(closeTimer);
+    }
+}
+
+export default async function accessibilityTest(website, {
+    approvedHosts,
+    scanPolicy,
+    proxyUrl
+} = {}) {
     if (typeof website !== "string") {
         throw new TypeError("A website URL is required.");
     }
+    const targetHosts = scanPolicy
+        ? new Set(scanPolicy.targetHosts)
+        : approvedHosts;
+    const resourceHosts = scanPolicy
+        ? new Set(scanPolicy.resourceHosts)
+        : approvedHosts;
 
-    const launchOptions = createScannerLaunchOptions();
-    const initialDestination = await resolvePublicDestination(website);
-    const initialUrl = initialDestination.url.href;
-
-    const { source: axesource } = pkg;
     const start = Date.now();
     const deadline = start + 90000;
     const remainingTime = () => {
@@ -40,6 +105,15 @@ export default async function accessibilityTest(website) {
         return Promise.race([operation, timeout]).finally(() => clearTimeout(timer));
     };
 
+    const launchOptions = createScannerLaunchOptions(proxyUrl);
+    const initialDestination = await withinTimeLimit(resolvePublicDestination(
+        website,
+        undefined,
+        targetHosts
+    ));
+    const initialUrl = initialDestination.url.href;
+    const { source: axesource } = pkg;
+
     let browser;
     let scanError;
     try {
@@ -53,7 +127,10 @@ export default async function accessibilityTest(website) {
         page.setDefaultNavigationTimeout(30000);
         await page.setBypassServiceWorker(true);
         await page.setRequestInterception(true);
-        page.on("request", createBrowserRequestHandler());
+        page.on("request", createBrowserRequestHandler({
+            targetHosts,
+            resourceHosts
+        }));
         page.on("popup", (popup) => {
             popup.close().catch((error) => {
                 console.warn("Could not close a scanner popup:", error.message);
@@ -73,28 +150,40 @@ export default async function accessibilityTest(website) {
             timeout: Math.min(30000, remainingTime())
         });
 
-        const links = await withinTimeLimit(page.evaluate(() => {
-            return [...document.querySelectorAll("a")]
-                .map(a => a.href)
-                .filter(href => href && href.startsWith("http"));
-        }));
-
         const baseOrigin = initialDestination.url.origin;
+        const links = await withinTimeLimit(page.evaluate((origin, linkLimit, inspectLimit) => {
+            const found = [];
+            const anchors = document.querySelectorAll("a[href]");
+            const inspected = Math.min(anchors.length, inspectLimit);
+            for (let index = 0; index < inspected && found.length < linkLimit; index += 1) {
+                const href = anchors[index].href;
+                try {
+                    if (new URL(href).origin === origin) {
+                        found.push(href);
+                    }
+                } catch {
+                    continue;
+                }
+            }
+            return found;
+        }, baseOrigin, MAX_PAGES_TO_SCAN - 1, MAX_DISCOVERED_LINKS_TO_INSPECT));
+
         const filteredLinks = [];
         for (const link of links) {
             try {
-                const destination = await withinTimeLimit(resolvePublicDestination(link));
-                if (destination.url.origin === baseOrigin) {
-                    filteredLinks.push(destination.url.href);
+                const destination = validateScannerUrl(link, targetHosts);
+                if (destination.origin === baseOrigin) {
+                    filteredLinks.push(destination.href);
                 }
             } catch (error) {
                 console.warn(
-                    "Skipping an unsafe or unresolved discovered scan link:",
+                    "Skipping an unauthorized discovered scan link:",
                     error.code || "URL_VALIDATION_FAILED"
                 );
             }
         }
-        const pagesToScan = [...new Set([initialUrl, ...filteredLinks])].slice(0, 5);
+        const pagesToScan = [...new Set([initialUrl, ...filteredLinks])]
+            .slice(0, MAX_PAGES_TO_SCAN);
         const allResults = [];
 
         for (const url of pagesToScan) {
@@ -138,28 +227,13 @@ export default async function accessibilityTest(website) {
         throw error;
     } finally {
         if (browser) {
-            let closeTimer;
             try {
-                await Promise.race([
-                    browser.close(),
-                    new Promise((resolve, reject) => {
-                        closeTimer = setTimeout(
-                            () => reject(new Error("Puppeteer browser shutdown timed out.")),
-                            5000
-                        );
-                    })
-                ]);
+                await closeBrowserAndWait(browser);
             } catch (closeError) {
-                const browserProcess = browser.process();
-                if (browserProcess && !browserProcess.killed) {
-                    browserProcess.kill();
-                }
                 console.error("Failed to close Puppeteer browser:", closeError);
                 if (!scanError) {
                     throw closeError;
                 }
-            } finally {
-                clearTimeout(closeTimer);
             }
         }
     }

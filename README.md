@@ -14,13 +14,84 @@ Native email verification is independent of the registration session: a link can
 
 Resend verification rotates the stored token only after Nodemailer reports an accepted recipient, so an SMTP rejection does not invalidate the previous link. SMTP acceptance does not guarantee final inbox delivery. Delivery failures return a generic service error and emit sanitized backend logs containing only the flow, whether credentials are configured, and safe SMTP error/response codes. A resend that is ineligible (for example, incorrect credentials, an already verified account, or a Google-only account) intentionally returns the generic response without sending mail.
 
-The current verification sender uses Gmail SMTP (`EMAIL` and `EMAIL_PASS`). Render Free blocks outbound SMTP ports 25, 465, and 587, so native registration email delivery is unavailable there until a suitable HTTPS email provider is configured. Do not use a free-webmail From address as a production substitute without validating its deliverability.
+Local development defaults to Gmail SMTP (`EMAIL_TRANSPORT=smtp`, `EMAIL`, and `EMAIL_PASS`). Render Free blocks outbound SMTP ports 25, 465, and 587, so production native registration and resend remain disabled unless `EMAIL_AUTH_ENABLED=true`, `EMAIL_TRANSPORT=emailjs`, and all four EmailJS settings (`EMAILJS_SERVICE_ID`, `EMAILJS_TEMPLATE_ID`, `EMAILJS_PUBLIC_KEY`, `EMAILJS_PRIVATE_KEY`) are configured. Production SMTP is explicitly blocked even if `EMAIL_AUTH_ENABLED=true`. If EmailJS is used for a low-volume restricted MVP, enable "Allow EmailJS API for non-browser applications" in EmailJS Account -> Security, create a template using `{{to_email}}` and `{{verification_link}}`, and note the free-tier limits (200 requests/month, EmailJS footer branding, and personal Gmail sender reputation/anti-spam constraints). Otherwise, leave `EMAIL_AUTH_ENABLED` unset or `false` to preserve Google OAuth and existing verified native logins.
 
 The scan and AI API contracts are:
 
 - `POST /analytics_back` with `{ "audit_id": "…" }` starts an authorized scan. The legacy GET returns 405.
 - `GET /analytics_data?audit_id=…` only reads saved accessibility results.
 - `POST /analytics/recommendations` with `{ "audit_id": "…" }` requests recommendations after ownership validation. The legacy analytics-data GET does not invoke AI.
+
+Gemini recommendations use configurable stable models (`GEMINI_PRIMARY_MODEL`, defaulting to `gemini-3.5-flash-lite`, and `GEMINI_FALLBACK_MODEL`, defaulting to `gemini-3.1-flash-lite`; set `GEMINI_FALLBACK_MODEL=none` to disable fallback). Requests use structured JSON with the `{ issue, fix }` response schema, validate each field and output size before returning or caching, and enforce a 2-attempt limit within a 30-second total deadline. On transient `503`, `504`, or timeout errors, the backend switches immediately to the fallback model; HTTP `429` is not retried. If both models fail, the saved accessibility results remain available and the API returns `503 AI_RECOMMENDATIONS_UNAVAILABLE`.
+
+## Administrator-approved accessibility scanning
+
+Puppeteer + Axe scanning is disabled unless `SCANNER_ENABLED=true` is explicitly set. When enabled, configure `SCANNER_APPROVED_HOSTS` as a comma-separated list of exact DNS hostnames for globally approved demo targets (for example, `demo.example.com`). Wildcards, IP literals, ports, and path components are rejected. This environment list is separate from customer-specific database grants.
+
+The backend starts an HTTP proxy bound only to `127.0.0.1` for readiness and creates a separate proxy with an immutable host policy for each scan. It validates each proxied destination, rejects private/reserved or mixed DNS answers, and pins outbound sockets to validated IPs. The `/features` endpoint advertises scanning only after the readiness proxy is listening and the approved-host configuration is valid. `SCANNER_EGRESS_PROXY_URL` is not used by this internal-proxy workflow.
+
+For local testing, set both variables in the server process environment and use an administrator-approved public test site. Keep `SCANNER_ENABLED` unset or `false` in production until the scanner has passed security and operational review. The loopback proxy is not a host firewall: Render Free does not provide a network boundary that can guarantee Chromium has no direct-egress path, so this restricted scanner must not be represented as hard network isolation or unrestricted URL scanning.
+
+## Super Admin and customer domain approvals
+
+The additive schema migration `server/migrations/20261230_customer_domain_authorization.sql` adds the default `user`/`super_admin` role, customer-owned domain requests, target/resource authorization grants, and transactional administrator decision logs. Existing registration and Google OAuth flows do not accept or assign roles. The application does not run this migration automatically.
+
+Before applying it, connect to the intended Neon database and check the `users.id` and `users.verified` column types, the primary/unique key on `users.id`, existing role/table/index names, and the migration history. For example:
+
+```sql
+SELECT column_name, data_type, udt_name, is_nullable
+FROM information_schema.columns
+WHERE table_schema = current_schema()
+  AND table_name = 'users'
+  AND column_name IN ('id', 'email', 'verified', 'role')
+ORDER BY ordinal_position;
+
+SELECT conname, contype
+FROM pg_constraint
+WHERE conrelid = 'users'::regclass
+ORDER BY conname;
+
+SELECT indexname, indexdef
+FROM pg_indexes
+WHERE schemaname = current_schema()
+  AND tablename IN (
+    'users', 'customer_domain_requests', 'customer_domain_grants',
+    'administrator_domain_audit_log'
+  )
+ORDER BY tablename, indexname;
+```
+
+Back up the target database, review the output, then apply the migration explicitly with `psql -v ON_ERROR_STOP=1 -f server/migrations/20261230_customer_domain_authorization.sql`. It is transactional and fails if `users.id` cannot be resolved. Do not apply it before the target schema and migration history are confirmed.
+
+To promote an existing verified account after the migration, use a parameterized prepared statement in a SQL session; provide the chosen account's email at execution time, verify exactly one row is returned, and commit only then:
+
+```sql
+PREPARE promote_verified_super_admin(text) AS
+    UPDATE users
+       SET role = 'super_admin'
+     WHERE id = (
+         SELECT id
+           FROM users
+          WHERE lower(btrim(email)) = lower(btrim($1))
+            AND verified IS TRUE
+          FOR UPDATE
+     )
+       AND verified IS TRUE
+    RETURNING id, email, role;
+
+BEGIN;
+EXECUTE promote_verified_super_admin('verified-account-email');
+-- Commit only after confirming exactly one verified account was updated.
+-- Otherwise ROLLBACK.
+COMMIT;
+DEALLOCATE promote_verified_super_admin;
+```
+
+Authenticated customers can use `GET /domain-requests` and `POST /domain-requests`; requests are private to the submitting user. Super Admin APIs are `GET /admin/domain-requests` and `POST /admin/domain-requests/:requestId/approve`, `/admin/domain-requests/:requestId/reject`, or `/admin/domain-requests/:requestId/revoke`. All state changes retain the global Origin/CSRF checks and use existing URL-submission or persistence rate limits. The admin decision transaction rechecks the current verified database role, updates request/grant state, and writes the audit row atomically. Approval requires the administrator's explicit manual confirmation plus an evidence/reference; it is not automated DNS ownership verification.
+
+An approved `target` hostname can be a top-level page or redirect. A `resource` hostname can serve subresources but cannot become a top-level navigation target. A scan receives only a frozen snapshot of the current user's grants; environment demo hosts remain a separate global list and are not copied into customer grants. Each new scan reads grants from PostgreSQL, so a revocation blocks subsequent scans without a restart. A scan already in progress completes under its bounded snapshot policy and existing 90-second timeout; it cannot gain newly approved hosts mid-scan.
+
+The Super Admin dashboard does not confer access to customer audit reports. Account-specific grants are not full organization/tenant isolation. Keep `SCANNER_ENABLED` disabled until the migration, account promotion, access checks, and operational review are complete. Render Free still lacks enforceable hard network isolation, so no loopback proxy can guarantee the absence of all Chromium direct-egress paths.
 
 Rate limits use an in-memory Express store and reset when a process restarts. Defaults:
 
@@ -44,4 +115,4 @@ Production PostgreSQL connections require certificate validation. SSL-related pa
 
 Raw scan reports and model-versioned AI recommendations are stored in the PostgreSQL `audit_reports` table. Reports are limited to 2 MiB each; this does not impose an aggregate retention quota, so monitor Neon Free storage and arrange retention before the database approaches its limit. Existing historical `audit_results` remain readable.
 
-The rate-limit store and scan concurrency guard remain process-scoped and reset on restart. Multi-instance deployments need shared rate limiting and distributed scan coordination. Apply the manual migrations in order after inspecting the target schema: `20261228_auth_identity_unification.sql`, `20261229_verification_token_expiry.sql`, then `20261230_durable_audit_reports.sql`. These migrations must be reviewed and applied through an approved procedure; none is run automatically by the application.
+The rate-limit store and scan concurrency guard remain process-scoped and reset on restart. Multi-instance deployments need shared rate limiting and distributed scan coordination. Review and apply the manual migrations in order after inspecting the target schema: `20261228_auth_identity_unification.sql`, `20261229_verification_token_expiry.sql`, `20261230_durable_audit_reports.sql`, then `20261230_customer_domain_authorization.sql`. These migrations must be applied through an approved procedure; none is run automatically by the application.

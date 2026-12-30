@@ -1,15 +1,40 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import Image from 'next/image';
+import Link from 'next/link';
 import { Poppins } from 'next/font/google';
 import { API_URL, fetchJson, getCsrfToken } from '@/lib/api';
+import AdminDashboardLink from '@/components/AdminDashboardLink';
+import DomainApprovalRequests from '@/components/DomainApprovalRequests';
 
 const poppins = Poppins({
   subsets: ['latin'],
   weight: ['400'],
 });
+
+const EXPECTED_URL_INPUT_ERROR_CODES = new Set([
+  'DOMAIN_NOT_APPROVED',
+  'URL_REQUIRED',
+  'INVALID_URL',
+  'UNSUPPORTED_URL_SCHEME',
+  'URL_CREDENTIALS_NOT_ALLOWED',
+  'NON_PUBLIC_DESTINATION',
+  'DESTINATION_PORT_NOT_ALLOWED',
+  'INVALID_REDIRECT',
+  'TOO_MANY_REDIRECTS',
+  'SCANNING_UNAVAILABLE',
+  'SCANNER_NOT_READY',
+  'SCAN_BUSY',
+  'RATE_LIMITED',
+  'TARGET_TIMEOUT',
+  'TARGET_UNREACHABLE',
+  'DNS_RESOLUTION_FAILED',
+]);
+
+function isExpectedUrlInputError(error) {
+  return error?.status === 429 || EXPECTED_URL_INPUT_ERROR_CODES.has(error?.code);
+}
 
 export default function UrlInputForm() {
   const [url1, seturl1] = useState('');
@@ -22,7 +47,11 @@ export default function UrlInputForm() {
   const [linkMessageOverride, setLinkMessageOverride] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [newScansEnabled, setNewScansEnabled] = useState(false);
+  const [demoHosts, setDemoHosts] = useState([]);
   const [scanError, setScanError] = useState('');
+  const [scanErrorSeverity, setScanErrorSeverity] = useState('warning');
+  const [unauthorizedHostname, setUnauthorizedHostname] = useState('');
+  const urlInputRef = useRef(null);
   const router = useRouter();
   const searchParams = useSearchParams();
   const linkResult = searchParams.get('google_link');
@@ -43,6 +72,7 @@ export default function UrlInputForm() {
 
     setSubmitting(true);
     setScanError('');
+    setUnauthorizedHostname('');
     try {
       const data = await fetchJson(`${API_URL}/url_input`, {
         method: 'POST',
@@ -52,8 +82,27 @@ export default function UrlInputForm() {
       });
       router.push(`/analytics?url=${encodeURIComponent(data.url)}&audit_id=${encodeURIComponent(data.audit_id)}`);
     } catch (error) {
-      console.error('Could not create an audit:', error);
-      setScanError(error.message);
+      const expected = isExpectedUrlInputError(error);
+      if (!expected) {
+        console.error('Could not create an audit:', error);
+      }
+      setScanErrorSeverity(expected ? 'warning' : 'error');
+      if (error?.code === 'DOMAIN_NOT_APPROVED') {
+        setScanError(
+          sessionStatus === 'guest'
+            ? 'Only approved demo websites can be scanned in guest mode. Select an approved demo website below or sign in to request access.'
+            : 'This website requires domain approval from Team IntelliAccess before it can be scanned. You can request approval below.'
+        );
+        try {
+          setUnauthorizedHostname(new URL(url1.trim()).hostname.toLowerCase().replace(/\.+$/, ''));
+        } catch {
+          setUnauthorizedHostname('');
+        }
+      } else if (error?.status === 429 && error?.retryAfterSeconds) {
+        setScanError(`${error.message} Please try again in about ${error.retryAfterSeconds} seconds.`);
+      } else {
+        setScanError(error?.message || 'The audit request could not be completed.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -89,7 +138,15 @@ export default function UrlInputForm() {
     let active = true;
     fetchJson(`${API_URL}/features`, { cache: 'no-store' })
       .then((features) => {
-        if (active) setNewScansEnabled(features?.newScansEnabled === true);
+        if (!active) return;
+        setNewScansEnabled(features?.newScansEnabled === true);
+        setDemoHosts(
+          Array.isArray(features?.demoHosts)
+            ? features.demoHosts.filter(
+                (host) => typeof host === 'string' && /^[a-z0-9.-]+$/i.test(host)
+              )
+            : []
+        );
       })
       .catch((error) => {
         console.warn('Scanner availability could not be confirmed:', error);
@@ -98,6 +155,14 @@ export default function UrlInputForm() {
       active = false;
     };
   }, []);
+
+  function handleSelectDemoHost(host) {
+    if (!newScansEnabled || submitting) return;
+    seturl1(`https://${host}`);
+    setScanError('');
+    setUnauthorizedHostname('');
+    urlInputRef.current?.focus();
+  }
 
   async function handleGoogleLink(e) {
     e.preventDefault();
@@ -138,6 +203,9 @@ export default function UrlInputForm() {
       <p className="mb-6 text-center text-2xl font-bold text-white sm:text-3xl">
         Welcome! <span className="text-blue-300">{displayedUsername || (sessionStatus === 'guest' ? 'Guest' : 'User')}</span> 🙏😀
       </p>
+      <div className="mb-4 flex justify-end">
+        <AdminDashboardLink />
+      </div>
       {sessionStatus === 'invalid' && (
         <p role="alert" className="mb-4 rounded border border-red-300 bg-red-950/70 p-3 text-red-100">
           Your sign-in session is no longer valid. Sign in again before creating an audit.
@@ -155,26 +223,39 @@ export default function UrlInputForm() {
       )}
       {!newScansEnabled && (
         <p role="status" aria-live="polite" className="mb-4 rounded border border-amber-300 bg-amber-950/70 p-3 text-sm text-amber-100">
-          New accessibility scans are temporarily unavailable while secure scanning infrastructure is configured. Previously saved, authorized reports remain available.
-        </p>
-      )}
-      {scanError && (
-        <p role="alert" aria-live="assertive" className="mb-4 rounded border border-red-300 bg-red-950/70 p-3 text-sm text-red-100">
-          {scanError}
+          New accessibility scans are disabled or the secure scanner is not ready. Only administrator-approved website domains can be scanned. Previously saved, authorized reports remain available.
         </p>
       )}
       <label htmlFor="url-input" className="mb-2 block text-base text-slate-100 sm:text-lg">
         Please Enter Website URL:
       </label>
       <input
+        ref={urlInputRef}
         type="url"
         id="url-input"
         name="website_url"
+        value={url1}
         placeholder="https://example.com"
         disabled={!newScansEnabled}
+        aria-invalid={Boolean(scanError)}
+        aria-describedby={scanError ? 'url-input-error' : undefined}
         onChange={(e) => seturl1(e.target.value)}
         className="w-full rounded-lg border border-slate-500 bg-slate-900 px-3 py-2 text-sm leading-tight text-white shadow placeholder:text-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 sm:text-base"
       />
+      {scanError && (
+        <p
+          id="url-input-error"
+          role="alert"
+          aria-live="assertive"
+          className={`mt-3 rounded-lg border p-3 text-sm ${
+            scanErrorSeverity === 'warning'
+              ? 'border-amber-300/60 bg-amber-950/75 text-amber-100'
+              : 'border-red-300 bg-red-950/70 text-red-100'
+          }`}
+        >
+          {scanError}
+        </p>
+      )}
       <button
         type="button"
         disabled={!newScansEnabled || submitting || sessionStatus === 'loading' || sessionStatus === 'invalid' || sessionStatus === 'unavailable'}
@@ -183,6 +264,66 @@ export default function UrlInputForm() {
       >
         {submitting ? 'Submitting...' : 'Get Info'}
       </button>
+      {sessionStatus === 'guest' && (
+        <section
+          aria-labelledby="guest-demo-heading"
+          className="mt-6 rounded-xl border border-blue-400/25 bg-slate-900/75 p-5"
+        >
+          <h2 id="guest-demo-heading" className="text-lg font-semibold text-white">
+            Guest Access — Demo Mode
+          </h2>
+          <p className="mt-1 text-sm text-slate-200">
+            Explore IntelliAccess using our approved demonstration websites.
+          </p>
+          {!newScansEnabled ? (
+            <p role="status" className="mt-3 rounded-lg border border-amber-300/40 bg-amber-950/60 p-3 text-sm text-amber-100">
+              Demo scanning is temporarily unavailable.
+            </p>
+          ) : demoHosts.length > 0 ? (
+            <ul className="mt-3 flex flex-wrap gap-2" aria-label="Approved demonstration websites">
+              {demoHosts.map((host) => {
+                const targetUrl = `https://${host}`;
+                const selected = url1 === targetUrl;
+                return (
+                  <li key={host}>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      aria-pressed={selected}
+                      aria-label={`Use demo website ${targetUrl}`}
+                      onClick={() => handleSelectDemoHost(host)}
+                      className={`rounded-full border px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 disabled:cursor-not-allowed disabled:opacity-50 ${
+                        selected
+                          ? 'border-blue-300 bg-blue-600 text-white'
+                          : 'border-blue-300/40 bg-blue-950/70 text-blue-100 hover:bg-blue-900/80'
+                      }`}
+                    >
+                      {host}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="mt-3 text-sm text-slate-300">
+              No demonstration websites are currently configured.
+            </p>
+          )}
+          <hr className="my-5 border-slate-700" />
+          <h3 className="text-base font-semibold text-white">
+            Want to audit your company&apos;s website?
+          </h3>
+          <p className="mt-1 text-sm text-slate-200">
+            Sign in and request domain authorization from the IntelliAccess team to unlock private website auditing.
+          </p>
+          <Link
+            href="/login"
+            className="mt-4 inline-flex w-full items-center justify-center rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md transition-colors hover:bg-blue-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 sm:w-auto"
+          >
+            Sign In to Request Access
+          </Link>
+        </section>
+      )}
       {sessionStatus === 'authenticated' && authMethod === 'password' && googleLinked && (
         <p role="status" className="mt-6 border-t border-slate-600 pt-4 text-sm text-slate-100">
           A Google account is linked to this account.
@@ -212,6 +353,11 @@ export default function UrlInputForm() {
           </button>
         </form>
       )}
+      <DomainApprovalRequests
+        key={unauthorizedHostname || 'domain-requests'}
+        sessionStatus={sessionStatus}
+        unauthorizedHostname={unauthorizedHostname}
+      />
     </div>
   );
 }

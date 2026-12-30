@@ -51,7 +51,7 @@ export class ScannerConfigurationError extends Error {
     constructor(message) {
         super(message);
         this.name = "ScannerConfigurationError";
-        this.code = "SCANNER_ISOLATION_REQUIRED";
+        this.code = "SCANNER_NOT_READY";
         this.status = 503;
     }
 }
@@ -145,6 +145,16 @@ export function isPublicIp(address) {
     return false;
 }
 
+export function areSameIpAddress(leftAddress, rightAddress) {
+    const family = net.isIP(leftAddress);
+    if (family === 0 || net.isIP(rightAddress) !== family) {
+        return false;
+    }
+    return family === 4
+        ? ipv4ToBigInt(leftAddress) === ipv4ToBigInt(rightAddress)
+        : ipv6ToBigInt(leftAddress) === ipv6ToBigInt(rightAddress);
+}
+
 export function normalizeHttpUrl(input) {
     if (typeof input !== "string" || !input.trim()) {
         throw new UrlSecurityError("INVALID_URL", "Enter a valid website URL.");
@@ -170,8 +180,8 @@ export function normalizeHttpUrl(input) {
         );
     }
 
-    const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    const normalizedHostname = hostname.replace(/\.+$/, "");
+    const hostname = canonicalHostname(url.hostname);
+    const normalizedHostname = hostname;
     if (!normalizedHostname
         || normalizedHostname === "localhost"
         || normalizedHostname === "home.arpa"
@@ -185,6 +195,85 @@ export function normalizeHttpUrl(input) {
 
     url.hostname = hostname;
     url.hash = "";
+    return url;
+}
+
+function canonicalHostname(hostname) {
+    return hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "");
+}
+
+export function parseApprovedHosts(value) {
+    if (typeof value !== "string" || !value.trim()) {
+        throw new ScannerConfigurationError(
+            "SCANNER_APPROVED_HOSTS must contain administrator-approved hostnames."
+        );
+    }
+
+    const hosts = new Set();
+    for (const entry of value.split(",")) {
+        const candidate = entry.trim();
+        if (!candidate || /[\/?#@:*]/.test(candidate)) {
+            throw new ScannerConfigurationError(
+                "SCANNER_APPROVED_HOSTS must contain plain hostnames without wildcards, ports, or paths."
+            );
+        }
+
+        let hostname;
+        try {
+            hostname = canonicalHostname(new URL(`https://${candidate}/`).hostname);
+        } catch {
+            throw new ScannerConfigurationError(
+                "SCANNER_APPROVED_HOSTS contains an invalid hostname."
+            );
+        }
+        if (net.isIP(hostname)
+            || hostname.length > 253
+            || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(hostname)) {
+            throw new ScannerConfigurationError(
+                "SCANNER_APPROVED_HOSTS must contain valid DNS hostnames, not IP addresses."
+            );
+        }
+        try {
+            normalizeHttpUrl(`https://${hostname}/`);
+        } catch {
+            throw new ScannerConfigurationError(
+                "SCANNER_APPROVED_HOSTS cannot contain local or reserved hostnames."
+            );
+        }
+        hosts.add(hostname);
+    }
+    if (hosts.size === 0) {
+        throw new ScannerConfigurationError(
+            "SCANNER_APPROVED_HOSTS must contain administrator-approved hostnames."
+        );
+    }
+    return hosts;
+}
+
+export function validateScannerUrl(input, approvedHosts) {
+    const url = normalizeHttpUrl(input instanceof URL ? input.href : input);
+    const hostname = canonicalHostname(url.hostname);
+
+    if (!(approvedHosts instanceof Set) || approvedHosts.size === 0) {
+        throw new ScannerConfigurationError(
+            "Administrator-approved scanner hostnames are not configured."
+        );
+    }
+    if (!approvedHosts.has(hostname)) {
+        throw new UrlSecurityError(
+            "DOMAIN_NOT_APPROVED",
+            "This website is not approved for scanning. Contact an administrator.",
+            403
+        );
+    }
+
+    const expectedPort = url.protocol === "https:" ? "443" : "80";
+    if (url.port && url.port !== expectedPort) {
+        throw new UrlSecurityError(
+            "DESTINATION_PORT_NOT_ALLOWED",
+            "Only standard HTTP and HTTPS website ports can be scanned."
+        );
+    }
     return url;
 }
 
@@ -212,8 +301,12 @@ export function createPinnedLookup(address) {
     };
 }
 
-export async function resolvePublicDestination(input, resolver = dnsLookup) {
-    const url = normalizeHttpUrl(input instanceof URL ? input.href : input);
+export async function resolvePublicDestination(
+    input,
+    resolver = dnsLookup,
+    approvedHosts
+) {
+    const url = validateScannerUrl(input, approvedHosts);
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const family = net.isIP(hostname);
     let addresses;
@@ -309,14 +402,15 @@ export async function fetchPublicUrl(input, {
     resolver = dnsLookup,
     request = requestPinnedDestination,
     timeoutMs = 15000,
-    maxRedirects = MAX_REDIRECTS
+    maxRedirects = MAX_REDIRECTS,
+    approvedHosts
 } = {}) {
-    const initialUrl = normalizeHttpUrl(input);
+    const initialUrl = validateScannerUrl(input, approvedHosts);
     let currentUrl = initialUrl;
     let redirects = 0;
 
     while (true) {
-        const destination = await resolvePublicDestination(currentUrl, resolver);
+        const destination = await resolvePublicDestination(currentUrl, resolver, approvedHosts);
         const response = await request(
             destination.url,
             destination.pinnedAddress,
@@ -348,13 +442,15 @@ export async function fetchPublicUrl(input, {
                 502
             );
         }
-        currentUrl = normalizeHttpUrl(redirectedUrl.href);
+        currentUrl = validateScannerUrl(redirectedUrl.href, approvedHosts);
         redirects += 1;
     }
 }
 
 export function createBrowserRequestHandler({
-    resolver = dnsLookup,
+    approvedHosts,
+    targetHosts = approvedHosts,
+    resourceHosts = approvedHosts,
     maxRedirects = MAX_REDIRECTS
 } = {}) {
     return async (request) => {
@@ -368,7 +464,16 @@ export function createBrowserRequestHandler({
                     "The website redirected too many times."
                 );
             }
-            await resolvePublicDestination(request.url(), resolver);
+            const isNavigation = request.isNavigationRequest?.() === true;
+            const frame = isNavigation ? request.frame?.() : null;
+            const isMainFrameNavigation = isNavigation
+                && (!frame
+                    || typeof frame.parentFrame !== "function"
+                    || frame.parentFrame() === null);
+            validateScannerUrl(
+                request.url(),
+                isMainFrameNavigation ? targetHosts : resourceHosts
+            );
             if (!request.isInterceptResolutionHandled?.()) {
                 await request.continue();
             }
@@ -380,13 +485,11 @@ export function createBrowserRequestHandler({
     };
 }
 
-export function createScannerLaunchOptions(env = process.env, platform = process.platform) {
-    const proxyAddress = env.SCANNER_EGRESS_PROXY_URL;
+export function createScannerLaunchOptions(proxyAddress, platform = process.platform) {
     let proxyUrl;
-
-    if (env.NODE_ENV === "production" && !proxyAddress) {
+    if (!proxyAddress) {
         throw new ScannerConfigurationError(
-            "Scanning is disabled in production until a controlled egress proxy is configured."
+            "The internal scanner proxy is not ready."
         );
     }
 
@@ -396,15 +499,16 @@ export function createScannerLaunchOptions(env = process.env, platform = process
         } catch {
             throw new ScannerConfigurationError("The configured scanner egress proxy URL is invalid.");
         }
-        if ((proxyUrl.protocol !== "http:" && proxyUrl.protocol !== "https:")
-            || !proxyUrl.hostname
+        if (proxyUrl.protocol !== "http:"
+            || proxyUrl.hostname !== "127.0.0.1"
+            || !proxyUrl.port
             || proxyUrl.username
             || proxyUrl.password
             || proxyUrl.pathname !== "/"
             || proxyUrl.search
             || proxyUrl.hash) {
             throw new ScannerConfigurationError(
-                "The scanner egress proxy must be an HTTP(S) origin without credentials or a path."
+                "The scanner proxy must be a loopback HTTP origin without credentials or a path."
             );
         }
     }
