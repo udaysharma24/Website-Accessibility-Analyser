@@ -67,7 +67,20 @@ export default function VerificationPending() {
       setPassword("")
       setMessage(response.message)
     } catch (error) {
-      console.error("Verification email request failed:", error)
+      const expected = error?.status === 429
+        || [400, 502, 503, 504].includes(error?.status)
+        || [
+          "RATE_LIMITED",
+          "EMAIL_AUTH_UNAVAILABLE",
+          "VERIFICATION_EMAIL_DELIVERY_FAILED",
+          "VERIFICATION_REQUEST_FAILED",
+          "CSRF_TOKEN_REQUIRED",
+          "CSRF_TOKEN_INVALID",
+          "ORIGIN_REJECTED",
+        ].includes(error?.code)
+      if (!expected) {
+        console.error("Verification email request failed:", error)
+      }
       setMessage(getRequestErrorMessage(error))
       setMessageIsError(true)
     } finally {
@@ -158,12 +171,17 @@ export default function VerificationPending() {
           </form>
         </div>
 
-        <Link
-          href="/login"
-          className="inline-block rounded font-medium text-blue-300 underline underline-offset-4 hover:text-blue-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-300"
-        >
-          Back to Sign In
-        </Link>
+        <div className="mt-6 rounded-xl border border-slate-700 bg-slate-950/60 p-4">
+          <p className="text-sm text-slate-200">
+            Already registered and verified? Sign in to access your IntelliAccess account.
+          </p>
+          <Link
+            href="/login"
+            className="mt-3 inline-flex w-full items-center justify-center rounded-lg border border-blue-300/60 bg-blue-950/70 px-4 py-2 text-sm font-semibold text-blue-100 transition hover:bg-blue-900/80 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 sm:w-auto"
+          >
+            Sign in to existing account
+          </Link>
+        </div>
       </section>
     </main>
   )

@@ -31,6 +31,7 @@ import {
     deliverThenRotateNativeVerificationToken,
     linkGoogleAccount,
     registerNativeAccount,
+    resolveExistingAccountForRegistration,
     resolveGoogleAccount
 } from "./accountService.js"
 import { authorizeAudit, getAuditOwnerId, getSessionIdentity } from "./auditAuthorization.js"
@@ -234,6 +235,34 @@ async function startserver() {
         {
             if (err instanceof AccountServiceError) {
                 if (err.code === "ACCOUNT_EXISTS") {
+                    const existingState = await resolveExistingAccountForRegistration(pool, {
+                        email,
+                        password,
+                        dummyPasswordHash,
+                        compare: bcrypt.compare.bind(bcrypt)
+                    });
+                    if (existingState === "verified_account_exists") {
+                        console.info(
+                            "[IntelliAccess] Registration matched a verified account with confirmed credentials; no verification email sent."
+                        );
+                        return res.set("Cache-Control", "no-store")
+                            .status(409)
+                            .json({
+                                code: "ACCOUNT_ALREADY_EXISTS",
+                                message: "An account already exists with this email address. Please sign in to your existing IntelliAccess account."
+                            });
+                    }
+                    if (existingState === "unverified_account_exists") {
+                        console.info(
+                            "[IntelliAccess] Registration matched an unverified account with confirmed credentials; no verification email sent."
+                        );
+                        return res.set("Cache-Control", "no-store")
+                            .status(409)
+                            .json({
+                                code: "ACCOUNT_PENDING_VERIFICATION",
+                                message: "An account with this email address is awaiting verification. Check your inbox or request a new verification link."
+                            });
+                    }
                     console.info(
                         "[IntelliAccess] Registration request matched an existing account; no verification email sent."
                     );

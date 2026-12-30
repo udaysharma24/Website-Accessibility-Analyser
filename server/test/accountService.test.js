@@ -8,6 +8,7 @@ import {
     getGoogleIdentity,
     linkGoogleAccount,
     registerNativeAccount,
+    resolveExistingAccountForRegistration,
     rotateNativeVerificationToken,
     resolveGoogleAccount
 } from "../accountService.js";
@@ -602,4 +603,121 @@ test("successful resend delivery rotates the token only after mail acceptance", 
 
     assert.equal(rotated, true);
     assert.deepEqual(events, ["email-accepted", "database-rotation"]);
+});
+
+test("new native account registration creates a pending account without affecting existing users", async () => {
+    const pool = new MemoryPool([
+        { id: 40, username: "Existing", email: "existing@example.com", password: "existing-hash", google_id: null, verified: true }
+    ]);
+    const created = await registerNativeAccount(pool, {
+        username: "New User",
+        email: " NewUser@Example.com ",
+        passwordHash: "new-hash",
+        verificationTokenHash: hashVerificationToken("new-token"),
+        verificationTokenExpiresAt: new Date("2026-12-31T00:00:00.000Z")
+    });
+
+    assert.equal(created.email, "newuser@example.com");
+    assert.equal(created.verified, false);
+    assert.equal(pool.users.length, 2);
+    assert.equal(pool.users[0].password, "existing-hash");
+    assert.equal(pool.users[0].verified, true);
+});
+
+test("existing verified account confirmation requires a matching password without enumeration", async () => {
+    const compared = [];
+    const pool = {
+        async query(_sql, values) {
+            assert.deepEqual(values, ["verified@example.com"]);
+            return {
+                rows: [{ id: 41, password: "verified-hash", verified: true }]
+            };
+        }
+    };
+    const compare = async (candidate, storedHash) => {
+        compared.push({ candidate, storedHash });
+        return candidate === "right-password" && storedHash === "verified-hash";
+    };
+
+    assert.equal(
+        await resolveExistingAccountForRegistration(pool, {
+            email: " Verified@Example.com ",
+            password: "right-password",
+            dummyPasswordHash: "dummy-hash",
+            compare
+        }),
+        "verified_account_exists"
+    );
+    assert.equal(
+        await resolveExistingAccountForRegistration(pool, {
+            email: " Verified@Example.com ",
+            password: "wrong-password",
+            dummyPasswordHash: "dummy-hash",
+            compare
+        }),
+        null
+    );
+    assert.deepEqual(compared, [
+        { candidate: "right-password", storedHash: "verified-hash" },
+        { candidate: "wrong-password", storedHash: "verified-hash" }
+    ]);
+});
+
+test("existing unverified account returns recovery state only after password confirmation", async () => {
+    const pool = {
+        async query() {
+            return {
+                rows: [{ id: 42, password: "pending-hash", verified: false }]
+            };
+        }
+    };
+    const compare = async (candidate, storedHash) =>
+        candidate === "right-password" && storedHash === "pending-hash";
+
+    assert.equal(
+        await resolveExistingAccountForRegistration(pool, {
+            email: "pending@example.com",
+            password: "right-password",
+            dummyPasswordHash: "dummy-hash",
+            compare
+        }),
+        "unverified_account_exists"
+    );
+    assert.equal(
+        await resolveExistingAccountForRegistration(pool, {
+            email: "pending@example.com",
+            password: "wrong-password",
+            dummyPasswordHash: "dummy-hash",
+            compare
+        }),
+        null
+    );
+});
+
+test("Google-only existing accounts stay generic and preserve constant-time comparison", async () => {
+    const compared = [];
+    const pool = {
+        async query() {
+            return {
+                rows: [{ id: 43, password: null, verified: true }]
+            };
+        }
+    };
+    const compare = async (candidate, storedHash) => {
+        compared.push({ candidate, storedHash });
+        return true;
+    };
+
+    assert.equal(
+        await resolveExistingAccountForRegistration(pool, {
+            email: "google-only@example.com",
+            password: "any-password",
+            dummyPasswordHash: "dummy-hash",
+            compare
+        }),
+        null
+    );
+    assert.deepEqual(compared, [
+        { candidate: "any-password", storedHash: "dummy-hash" }
+    ]);
 });

@@ -18,6 +18,7 @@ export default function Register() {
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [errorMessage, setErrorMessage] = useState("")
+  const [errorCode, setErrorCode] = useState(null)
   const [canRequestAnotherLink, setCanRequestAnotherLink] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [emailAuthEnabled, setEmailAuthEnabled] = useState(false)
@@ -42,6 +43,7 @@ export default function Register() {
 
     setSubmitting(true)
     setErrorMessage("")
+    setErrorCode(null)
     setCanRequestAnotherLink(false)
     try {
       await fetchJson(`${API_URL}/register`, {
@@ -52,9 +54,28 @@ export default function Register() {
       })
       router.push("/verification-pending")
     } catch (error) {
-      console.error("Registration request failed:", error)
-      setErrorMessage(error.message)
-      setCanRequestAnotherLink(error.code === "VERIFICATION_EMAIL_DELIVERY_FAILED")
+      const expected = error?.code === "ACCOUNT_ALREADY_EXISTS"
+        || error?.code === "ACCOUNT_PENDING_VERIFICATION"
+        || error?.code === "VERIFICATION_EMAIL_DELIVERY_FAILED"
+        || error?.code === "EMAIL_AUTH_UNAVAILABLE"
+        || error?.code === "CSRF_TOKEN_REQUIRED"
+        || error?.code === "CSRF_TOKEN_INVALID"
+        || error?.code === "ORIGIN_REJECTED"
+        || error?.code === "RATE_LIMITED"
+        || [400, 429, 502, 503, 504].includes(error?.status)
+      if (!expected) {
+        console.error("Registration request failed:", error)
+      }
+      setErrorCode(error?.code || null)
+      setErrorMessage(
+        error?.code === "ACCOUNT_ALREADY_EXISTS"
+          ? "An account already exists with this email address. Please sign in to your existing IntelliAccess account."
+          : error.message
+      )
+      setCanRequestAnotherLink(
+        error?.code === "VERIFICATION_EMAIL_DELIVERY_FAILED"
+        || error?.code === "ACCOUNT_PENDING_VERIFICATION"
+      )
     } finally {
       setSubmitting(false)
     }
@@ -135,15 +156,43 @@ export default function Register() {
           />
 
           {errorMessage && (
-            <div className="mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert" aria-live="assertive">
+            <div
+              className={`mb-4 rounded-lg border p-3 text-sm ${
+                errorCode === "ACCOUNT_ALREADY_EXISTS" || errorCode === "ACCOUNT_PENDING_VERIFICATION"
+                  ? "border-amber-300 bg-amber-50 text-amber-950"
+                  : "border-red-300 bg-red-50 text-red-900"
+              }`}
+              role="alert"
+              aria-live="assertive"
+            >
               <p>{errorMessage}</p>
-              {canRequestAnotherLink && (
+              {errorCode === "ACCOUNT_ALREADY_EXISTS" && (
                 <Link
-                  href="/verification-pending"
-                  className="mt-2 inline-block rounded font-medium underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                  href="/login"
+                  className="mt-2 inline-block rounded font-semibold text-blue-800 underline underline-offset-2 hover:text-blue-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
                 >
-                  Try requesting a verification link again
+                  Sign in to your account
                 </Link>
+              )}
+              {canRequestAnotherLink && (
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+                  <Link
+                    href="/verification-pending"
+                    className="inline-block rounded font-semibold text-blue-800 underline underline-offset-2 hover:text-blue-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                  >
+                    {errorCode === "ACCOUNT_PENDING_VERIFICATION"
+                      ? "Request a new verification link"
+                      : "Try requesting a verification link again"}
+                  </Link>
+                  {errorCode === "ACCOUNT_PENDING_VERIFICATION" && (
+                    <Link
+                      href="/login"
+                      className="inline-block rounded font-medium text-slate-900 underline underline-offset-2 hover:text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                    >
+                      Go to Sign In
+                    </Link>
+                  )}
+                </div>
               )}
             </div>
           )}

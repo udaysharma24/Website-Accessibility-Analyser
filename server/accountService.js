@@ -13,6 +13,37 @@ export class AccountServiceError extends Error {
     }
 }
 
+export async function resolveExistingAccountForRegistration(
+    pool,
+    { email, password, dummyPasswordHash, compare }
+) {
+    const normalizedEmail = normalizeEmail(email);
+    const result = normalizedEmail
+        ? await pool.query(
+            `SELECT id, password, verified
+             FROM users
+             WHERE lower(btrim(email)) = $1
+             ORDER BY id
+             LIMIT 2`,
+            [normalizedEmail]
+        )
+        : { rows: [] };
+    const user = result.rows.length === 1 ? result.rows[0] : null;
+    const candidatePassword = typeof password === "string" ? password : "";
+    const passwordMatches = await verifyPasswordHash(
+        candidatePassword,
+        user?.password || dummyPasswordHash,
+        compare
+    );
+
+    if (!user || typeof user.password !== "string" || !user.password || !passwordMatches) {
+        return null;
+    }
+    return user.verified === true
+        ? "verified_account_exists"
+        : "unverified_account_exists";
+}
+
 export async function authenticateVerificationResend(
     pool,
     { email, password, dummyPasswordHash, compare }
