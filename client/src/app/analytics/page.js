@@ -8,6 +8,7 @@ import Image from "next/image";
 import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon } from "lucide-react";
 import { useRouter, useSearchParams } from 'next/navigation';
 import PrintReport from "@/components/PrintReport";
+import AdminDashboardLink from "@/components/AdminDashboardLink";
 import { API_URL, fetchJson } from "@/lib/api";
 
 const poppins = Poppins({
@@ -231,14 +232,17 @@ function AnalyticsContent() {
     <div className="relative w-full">
       <div id="report" className={`${poppins.className} min-h-screen relative print:hidden mb-4`}>
         <div className="flex items-center justify-between px-4 sm:px-8 py-4">
-          <Image unoptimized width={407} height={166} className="h-12 sm:h-16" src="/IAlogo.png" alt="logo" />
-          <button
-            onClick={handlelogout}
-            className="flex items-center gap-2 px-3 sm:px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 cursor-pointer print:hidden text-sm sm:text-base"
-          >
-            <LogOutIcon className="w-4 h-4 sm:w-5 sm:h-5" />
-            Logout
-          </button>
+          <Image unoptimized width={407} height={166} className="h-12 w-auto object-contain sm:h-16" src="/IAlogo.png" alt="IntelliAccess" />
+          <div className="flex items-center gap-2">
+            <AdminDashboardLink variant="light" />
+            <button
+              onClick={handlelogout}
+              className="flex items-center gap-2 px-3 sm:px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 cursor-pointer print:hidden text-sm sm:text-base"
+            >
+              <LogOutIcon className="w-4 h-4 sm:w-5 sm:h-5" />
+              Logout
+            </button>
+          </div>
         </div>
 
         {loading && (

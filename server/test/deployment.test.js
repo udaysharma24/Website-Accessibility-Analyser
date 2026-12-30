@@ -99,29 +99,66 @@ test("report paths are unique per numeric audit ID and reject path input", () =>
     assert.throws(() => getAuditReportPath("../other"), /valid audit ID/i);
 });
 
-test("production feature availability defaults email auth and scanning to disabled", () => {
+const productionEmailJsEnv = {
+    EMAIL_TRANSPORT: "emailjs",
+    EMAILJS_SERVICE_ID: "service_test",
+    EMAILJS_TEMPLATE_ID: "template_test",
+    EMAILJS_PUBLIC_KEY: "public_key_test",
+    EMAILJS_PRIVATE_KEY: "private_key_test"
+};
+
+test("scanner availability requires explicit enablement and a ready internal proxy", () => {
     assert.deepEqual(
         getDeploymentFeatures({ NODE_ENV: "development" }),
-        { emailAuthEnabled: true, newScansEnabled: true }
+        { emailAuthEnabled: true, newScansEnabled: false }
     );
     assert.deepEqual(
-        getDeploymentFeatures({ NODE_ENV: "production" }),
+        getDeploymentFeatures({ NODE_ENV: "production" }, { scannerReady: true }),
         { emailAuthEnabled: false, newScansEnabled: false }
     );
     assert.deepEqual(
         getDeploymentFeatures({
             NODE_ENV: "production",
             EMAIL_AUTH_ENABLED: "true",
-            SCANNER_EGRESS_PROXY_URL: "https://controlled-egress.example"
-        }),
+            SCANNER_ENABLED: "true"
+        }, { scannerReady: false }),
+        { emailAuthEnabled: false, newScansEnabled: false }
+    );
+    assert.deepEqual(
+        getDeploymentFeatures({
+            NODE_ENV: "production",
+            EMAIL_AUTH_ENABLED: "true",
+            ...productionEmailJsEnv,
+            SCANNER_ENABLED: "true"
+        }, { scannerReady: false }),
+        { emailAuthEnabled: true, newScansEnabled: false }
+    );
+    assert.deepEqual(
+        getDeploymentFeatures({
+            NODE_ENV: "production",
+            EMAIL_AUTH_ENABLED: "true",
+            ...productionEmailJsEnv,
+            SCANNER_ENABLED: "true"
+        }, { scannerReady: true }),
         { emailAuthEnabled: true, newScansEnabled: true }
     );
     assert.equal(
         getDeploymentFeatures({
             NODE_ENV: "production",
+            EMAIL_AUTH_ENABLED: "true",
+            ...productionEmailJsEnv,
+            EMAILJS_PRIVATE_KEY: "",
+            SCANNER_ENABLED: "true"
+        }, { scannerReady: true }).emailAuthEnabled,
+        false
+    );
+    assert.equal(
+        getDeploymentFeatures({
+            NODE_ENV: "production",
             EMAIL_AUTH_ENABLED: "false",
-            SCANNER_EGRESS_PROXY_URL: "not-a-proxy"
-        }).newScansEnabled,
+            ...productionEmailJsEnv,
+            SCANNER_ENABLED: "not-true"
+        }, { scannerReady: true }).newScansEnabled,
         false
     );
 });
@@ -186,4 +223,35 @@ test("disabled scanner gate rejects new scan work before the handler runs", asyn
         smtpSend: 0,
         scan: 0
     });
+});
+
+test("scanner feature gate reflects live proxy readiness", async () => {
+    let proxyReady = true;
+    const features = () => ({ newScansEnabled: proxyReady });
+    const effects = { scan: 0 };
+    const app = express();
+    app.post("/", createFeatureGate("newScansEnabled", features), (_req, res) => {
+        effects.scan += 1;
+        res.status(200).end();
+    });
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+
+    try {
+        const available = await fetch(`http://127.0.0.1:${address.port}/`, {
+            method: "POST"
+        });
+        assert.equal(available.status, 200);
+
+        proxyReady = false;
+        const unavailable = await fetch(`http://127.0.0.1:${address.port}/`, {
+            method: "POST"
+        });
+        assert.equal(unavailable.status, 503);
+        assert.deepEqual(effects, { scan: 1 });
+    } finally {
+        server.close();
+        await once(server, "close");
+    }
 });

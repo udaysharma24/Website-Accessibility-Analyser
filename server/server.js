@@ -10,7 +10,7 @@ import session from "express-session"
 import { UAParser } from "ua-parser-js"
 import accessibilityTest from "./accessibilityTest.js"
 import passport from "passport"
-import getaccess_fixes, { AI_RECOMMENDATION_MODEL } from "./AI_accessibilityFixes.js"
+import getaccess_fixes, { getRecommendationCacheModel } from "./AI_accessibilityFixes.js"
 import nodemailer from "nodemailer"
 import crypto from "crypto"
 import helmet from "helmet";
@@ -34,7 +34,17 @@ import {
     resolveGoogleAccount
 } from "./accountService.js"
 import { authorizeAudit, getAuditOwnerId, getSessionIdentity } from "./auditAuthorization.js"
+import { authorizeSuperAdmin } from "./adminAuthorization.js"
 import { establishLoginSession } from "./sessionAuth.js"
+import {
+    createDomainRequest,
+    DomainAuthorizationError,
+    getAuthenticatedCustomer,
+    getScanPolicy,
+    listAdminDomainRequests,
+    listCustomerDomainRequests,
+    reviewDomainRequest
+} from "./domainAuthorization.js"
 import {
     AuditReportConflictError,
     AuditReportTooLargeError,
@@ -42,7 +52,14 @@ import {
     storeAuditReport,
     toAnalyticsReport
 } from "./auditReports.js"
-import { fetchPublicUrl, normalizeHttpUrl, ScannerConfigurationError, UrlSecurityError } from "./urlSecurity.js"
+import {
+    fetchPublicUrl,
+    normalizeHttpUrl,
+    parseApprovedHosts,
+    ScannerConfigurationError,
+    UrlSecurityError
+} from "./urlSecurity.js"
+import { startScannerProxy } from "./scannerProxy.js"
 import { createCsrfProtection, createCsrfToken } from "./csrfProtection.js"
 import { createRateLimiters } from "./rateLimits.js"
 import { getCachedRecommendations } from "./recommendationCache.js"
@@ -99,9 +116,24 @@ async function startserver() {
 
     const { clientUrl, corsOptions, allowedOrigins } = createCorsConfig(process.env);
     const rateLimits = createRateLimiters(process.env);
-    const deploymentFeatures = getDeploymentFeatures(process.env);
+    let scannerProxy = null;
+    let demoHosts = new Set();
+    const scannerRequested = process.env.SCANNER_ENABLED?.trim().toLowerCase() === "true";
+    if (scannerRequested) {
+        try {
+            demoHosts = parseApprovedHosts(process.env.SCANNER_APPROVED_HOSTS);
+            scannerProxy = await startScannerProxy({ approvedHosts: demoHosts });
+            console.info("The loopback scanner proxy is ready with administrator-approved hosts.");
+        } catch (error) {
+            console.error("Scanner startup failed; production scanning remains disabled:", error);
+        }
+    }
+    const getCurrentDeploymentFeatures = () => getDeploymentFeatures(process.env, {
+        scannerReady: scannerProxy?.isReady() === true
+    });
+    const deploymentFeatures = getCurrentDeploymentFeatures();
     const emailAuthGate = createFeatureGate("emailAuthEnabled", deploymentFeatures);
-    const newScansGate = createFeatureGate("newScansEnabled", deploymentFeatures);
+    const newScansGate = createFeatureGate("newScansEnabled", getCurrentDeploymentFeatures);
     const dummyPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
 
     app.use(cors(corsOptions));
@@ -136,6 +168,21 @@ async function startserver() {
     }));
     const asyncRoute = (handler) => (req, res, next) =>
         Promise.resolve().then(() => handler(req, res, next)).catch(next);
+    const noStore = (_req, res, next) => {
+        res.set("Cache-Control", "no-store");
+        return next();
+    };
+    const superAdminOnly = asyncRoute(async(req, res, next) => {
+        const access = await authorizeSuperAdmin(pool, req);
+        if (!access.allowed) {
+            return res.status(access.status).json({
+                code: access.code,
+                message: access.message
+            });
+        }
+        req.superAdminUserId = access.userId;
+        return next();
+    });
 
     app.get("/csrf-token", rateLimits.csrf, asyncRoute(async(req, res) => {
         req.session.csrfReady = true;
@@ -157,7 +204,11 @@ async function startserver() {
     });
     app.get("/features", (req, res) => {
         res.set("Cache-Control", "no-store");
-        return res.status(200).json(deploymentFeatures);
+        const features = getCurrentDeploymentFeatures();
+        return res.status(200).json({
+            ...features,
+            demoHosts: features.newScansEnabled ? [...demoHosts].sort() : []
+        });
     });
     app.post("/register", ...rateLimits.registration, emailAuthGate, asyncRoute(async(req, res)=>{
         const username= req.body.username
@@ -366,11 +417,39 @@ async function startserver() {
                 });
             }
 
+            let scanPolicy;
+            try {
+                scanPolicy = await getScanPolicy(pool, {
+                    targetUrl: parsedUrl.href,
+                    userId: identity.kind === "authenticated" ? identity.userId : null,
+                    demoHosts
+                });
+            } catch (error) {
+                if (error instanceof DomainAuthorizationError) {
+                    return res.status(error.status).json({
+                        code: error.code,
+                        message: error.message,
+                        status_code: error.status
+                    });
+                }
+                if (!(error instanceof UrlSecurityError)) {
+                    throw error;
+                }
+                return res.status(error.status).json({
+                    code: error.code,
+                    message: error.message,
+                    status_code: error.status
+                });
+            }
+
             const url = parsedUrl.toString();
             const start = Date.now();
             let response;
             try {
-                response = await fetchPublicUrl(url, { timeoutMs: 15000 });
+                response = await fetchPublicUrl(url, {
+                    approvedHosts: new Set(scanPolicy.targetHosts),
+                    timeoutMs: 15000
+                });
             } catch (error) {
                 if (error.code === "URL_FETCH_TIMEOUT") {
                     return res.status(504).json({
@@ -496,7 +575,7 @@ async function startserver() {
         if (existingReport) {
             return res.json({ url, audit_id: access.audit.id });
         }
-        if (!deploymentFeatures.newScansEnabled) {
+        if (!getCurrentDeploymentFeatures().newScansEnabled) {
             return sendFeatureUnavailable(res, "newScansEnabled");
         }
         if (scanInProgress) {
@@ -509,54 +588,90 @@ async function startserver() {
         }
 
         scanInProgress = true;
+        let scanProxy = null;
+        let scanError = null;
+        let response = null;
+        let reportPersistenceFailed = false;
         try {
-            const report = await accessibilityTest(url);
+            const scanPolicy = await getScanPolicy(pool, {
+                targetUrl: url,
+                userId: access.identity.kind === "authenticated"
+                    ? access.identity.userId
+                    : null,
+                demoHosts
+            });
+            const proxyHosts = new Set([
+                ...scanPolicy.targetHosts,
+                ...scanPolicy.resourceHosts
+            ]);
+            scanProxy = await startScannerProxy({ approvedHosts: proxyHosts });
+            const report = await accessibilityTest(url, {
+                scanPolicy,
+                proxyUrl: scanProxy.url
+            });
+            await scanProxy.close();
+            scanProxy = null;
             try {
                 await storeAuditReport(pool, access.audit.id, report);
             } catch (error) {
-                if (error instanceof AuditReportConflictError) {
-                    return res.status(409).json({
-                        code: "AUDIT_RESULTS_CONFLICT",
-                        message: error.message
-                    });
+                reportPersistenceFailed = true;
+                throw error;
+            }
+            response = { status: 200, body: { url, audit_id: access.audit.id } };
+        } catch (error) {
+            scanError = error;
+        } finally {
+            try {
+                if (scanProxy) {
+                    await scanProxy.close();
                 }
-                if (error instanceof AuditReportTooLargeError) {
-                    return res.status(413).json({
-                        code: "AUDIT_REPORT_TOO_LARGE",
-                        message: "The accessibility report exceeds the storage limit. Try scanning fewer or smaller pages."
-                    });
+            } catch (error) {
+                if (!scanError) {
+                    scanError = error;
                 }
-                console.error("Failed to persist accessibility report:", error);
+                console.error("Failed to close the per-scan loopback proxy:", error);
+            } finally {
+                scanInProgress = false;
+            }
+        }
+        if (scanError) {
+            console.error("Accessibility scan failed:", scanError);
+            if (scanError instanceof DomainAuthorizationError
+                || scanError instanceof ScannerConfigurationError
+                || scanError instanceof UrlSecurityError) {
+                return res.status(scanError.status).json({
+                    code: scanError.code,
+                    message: scanError.message
+                });
+            }
+            if (scanError instanceof AuditReportConflictError) {
+                return res.status(409).json({
+                    code: "AUDIT_RESULTS_CONFLICT",
+                    message: scanError.message
+                });
+            }
+            if (scanError instanceof AuditReportTooLargeError) {
+                return res.status(413).json({
+                    code: "AUDIT_REPORT_TOO_LARGE",
+                    message: "The accessibility report exceeds the storage limit. Try scanning fewer or smaller pages."
+                });
+            }
+            if (reportPersistenceFailed) {
                 return res.status(500).json({
                     code: "AUDIT_REPORT_PERSIST_FAILED",
                     message: "The scan completed, but its report could not be saved."
                 });
             }
-            return res.json({ url, audit_id: access.audit.id });
-        } catch (error) {
-            console.error("Accessibility scan failed:", error);
-            if (error instanceof ScannerConfigurationError) {
-                return res.status(error.status).json({
-                    code: error.code,
-                    message: error.message
-                });
-            }
-            if (error instanceof UrlSecurityError) {
-                return res.status(error.status).json({
-                    code: error.code,
-                    message: error.message
-                });
-            }
-            const timedOut = error.name === "TimeoutError" || /timeout/i.test(error.message || "");
+            const timedOut = scanError.name === "TimeoutError"
+                || /timeout/i.test(scanError.message || "");
             return res.status(timedOut ? 504 : 502).json({
                 code: timedOut ? "ACCESSIBILITY_SCAN_TIMEOUT" : "ACCESSIBILITY_SCAN_FAILED",
                 message: timedOut
                     ? "The target took too long to scan. Please try a smaller or faster website."
                     : "The accessibility scan could not be completed."
             });
-        } finally {
-            scanInProgress = false;
         }
+        return res.status(response.status).json(response.body);
     }))
     const googleOAuthEnabled = Boolean(
         process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
@@ -725,16 +840,83 @@ async function startserver() {
         })(req, res, next);
     });
 
+    app.get("/domain-requests", noStore, asyncRoute(async(req, res) => {
+        const customer = getAuthenticatedCustomer(req);
+        if (!customer.allowed) {
+            return res.status(customer.status).json({
+                code: customer.code,
+                message: customer.message
+            });
+        }
+        return res.status(200).json({
+            requests: await listCustomerDomainRequests(pool, customer.userId)
+        });
+    }));
+    app.post("/domain-requests", noStore, ...rateLimits.urlSubmission, asyncRoute(async(req, res) => {
+        const customer = getAuthenticatedCustomer(req);
+        if (!customer.allowed) {
+            return res.status(customer.status).json({
+                code: customer.code,
+                message: customer.message
+            });
+        }
+        try {
+            const request = await createDomainRequest(pool, customer.userId, req.body);
+            return res.status(201).json({ request });
+        } catch (error) {
+            if (error instanceof DomainAuthorizationError) {
+                return res.status(error.status).json({
+                    code: error.code,
+                    message: error.message
+                });
+            }
+            throw error;
+        }
+    }));
+    app.get("/admin/domain-requests", noStore, superAdminOnly, asyncRoute(async(_req, res) => {
+        return res.status(200).json(await listAdminDomainRequests(pool));
+    }));
+    for (const action of ["approve", "reject", "revoke"]) {
+        app.post(
+            `/admin/domain-requests/:requestId/${action}`,
+            noStore,
+            ...rateLimits.persist,
+            superAdminOnly,
+            asyncRoute(async(req, res) => {
+                try {
+                    const request = await reviewDomainRequest(pool, {
+                        requestId: req.params.requestId,
+                        administratorId: req.superAdminUserId,
+                        action,
+                        input: req.body
+                    });
+                    return res.status(200).json({ request });
+                } catch (error) {
+                    if (error instanceof DomainAuthorizationError) {
+                        return res.status(error.status).json({
+                            code: error.code,
+                            message: error.message
+                        });
+                    }
+                    throw error;
+                }
+            })
+        );
+    }
+
     app.get("/urlinput", (req, res)=>{
         const identity = sessionAuthFailure(req, res);
         if (!identity) {
             return;
         }
+        res.set("Cache-Control", "no-store");
         res.json({
             username: identity.kind === "authenticated" ? identity.user.username : null,
             authenticated: identity.kind === "authenticated",
             authMethod: identity.kind === "authenticated" ? req.session.authMethod : "guest",
-            googleLinked: identity.kind === "authenticated" && Boolean(identity.user.google_id)
+            googleLinked: identity.kind === "authenticated" && Boolean(identity.user.google_id),
+            isSuperAdmin: identity.kind === "authenticated"
+                && identity.user.role === "super_admin"
         });
     })
     app.get("/audit_access", asyncRoute(async(req, res) => {
@@ -861,7 +1043,7 @@ async function startserver() {
                 pool,
                 access.audit.id,
                 getaccess_fixes,
-                AI_RECOMMENDATION_MODEL
+                getRecommendationCacheModel(process.env)
             );
             if (fixes === null) {
                 return res.status(404).json({
@@ -891,9 +1073,16 @@ async function startserver() {
             message: "The server could not complete the request."
         });
     });
-    app.listen(port, ()=>{
+    const httpServer = app.listen(port, ()=>{
         console.log(`Server listening on port ${port}`)
-    })
+    });
+    if (scannerProxy) {
+        httpServer.once("close", () => {
+            scannerProxy.close().catch((error) => {
+                console.error("Failed to close the loopback scanner proxy:", error);
+            });
+        });
+    }
 }
 
 startserver().catch((error) => {

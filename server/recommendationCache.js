@@ -1,11 +1,10 @@
 import { loadAuditReport } from "./auditReports.js";
+import { isValidRecommendations } from "./AI_accessibilityFixes.js";
 
 const inFlightByPool = new WeakMap();
 
 function validRecommendations(value) {
-    return Array.isArray(value)
-        && value.every((item) =>
-            typeof item?.issue === "string" && typeof item?.fix === "string");
+    return isValidRecommendations(value);
 }
 
 function getPoolOperations(pool) {
@@ -38,11 +37,6 @@ export function getCachedRecommendations(pool, auditId, generate, model) {
             return null;
         }
 
-        if (record.recommendations !== null
-            && record.recommendations !== undefined
-            && !validRecommendations(record.recommendations)) {
-            throw new Error("The saved accessibility recommendations are invalid.");
-        }
         if (validRecommendations(record.recommendations)
             && record.recommendations_report_hash === record.report_hash
             && record.recommendations_model === model) {

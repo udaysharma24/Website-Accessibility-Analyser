@@ -60,7 +60,7 @@ function LoginContent() {
           unoptimized
           width={407}
           height={166}
-          className="h-12 sm:h-14 md:h-16 mb-6 self-start"
+          className="h-12 w-auto object-contain sm:h-14 md:h-16 mb-6 self-start"
           src="/IAlogo.png"
           alt="logo"
         />

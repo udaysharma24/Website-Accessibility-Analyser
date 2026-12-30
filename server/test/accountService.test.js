@@ -141,6 +141,42 @@ test("Google subject remains an exact string larger than INTEGER and BIGINT", ()
     assert.equal(identity.email, "user@example.com");
 });
 
+test("public native registration ignores administrator role input", async () => {
+    const statements = [];
+    const pool = {
+        async query(sql) {
+            statements.push(sql);
+            return sql.startsWith("SELECT")
+                ? { rows: [] }
+                : { rows: [{ id: 1, username: "customer", email: "customer@example.com", verified: false }] };
+        }
+    };
+    const created = await registerNativeAccount(pool, {
+        username: "customer",
+        email: "customer@example.com",
+        passwordHash: "hashed-password",
+        verificationTokenHash: "token-hash",
+        verificationTokenExpiresAt: new Date(),
+        role: "super_admin"
+    });
+
+    const insert = statements.find((sql) => sql.includes("INSERT INTO users"));
+    assert.match(insert, /verify_token_expires_at/);
+    assert.doesNotMatch(insert, /\brole\b/i);
+    assert.equal(created.id, 1);
+});
+
+test("Google OAuth profile data cannot assign an administrator role", async () => {
+    const pool = new MemoryPool();
+    const account = await resolveGoogleAccount(
+        pool,
+        getGoogleIdentity(googleProfile({ role: "super_admin" }))
+    );
+
+    assert.equal(account.id, 1);
+    assert.equal(pool.users[0].role, undefined);
+});
+
 test("Google accounts without a verified email are rejected", () => {
     const identity = getGoogleIdentity(googleProfile({ email_verified: false }));
     return assert.rejects(

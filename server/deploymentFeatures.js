@@ -1,4 +1,4 @@
-import { createScannerLaunchOptions, ScannerConfigurationError } from "./urlSecurity.js";
+import { isProductionEmailTransportReady } from "./verificationEmail.js";
 
 const FEATURE_FAILURES = Object.freeze({
     emailAuthEnabled: {
@@ -7,34 +7,30 @@ const FEATURE_FAILURES = Object.freeze({
     },
     newScansEnabled: {
         code: "SCANNING_UNAVAILABLE",
-        message: "New accessibility scans are temporarily unavailable while secure scanning infrastructure is configured."
+        message: "New accessibility scans are disabled or scanner security checks are not ready. Only administrator-approved website domains can be scanned."
     }
 });
 
 export function isEmailAuthEnabled(env = process.env) {
     const configuredValue = env.EMAIL_AUTH_ENABLED;
-    if (typeof configuredValue !== "string" || configuredValue.trim() === "") {
-        return env.NODE_ENV !== "production";
+    const requested = typeof configuredValue !== "string" || configuredValue.trim() === ""
+        ? env.NODE_ENV !== "production"
+        : configuredValue.trim().toLowerCase() === "true";
+    if (!requested) {
+        return false;
     }
-    return configuredValue.trim().toLowerCase() === "true";
+    if (env.NODE_ENV === "production" && !isProductionEmailTransportReady(env)) {
+        return false;
+    }
+    return true;
 }
 
-function isScannerEnabled(env) {
-    try {
-        createScannerLaunchOptions(env);
-        return true;
-    } catch (error) {
-        if (error instanceof ScannerConfigurationError) {
-            return false;
-        }
-        throw error;
-    }
-}
-
-export function getDeploymentFeatures(env = process.env) {
+export function getDeploymentFeatures(env = process.env, { scannerReady = false } = {}) {
     return Object.freeze({
         emailAuthEnabled: isEmailAuthEnabled(env),
-        newScansEnabled: isScannerEnabled(env)
+        newScansEnabled: typeof env.SCANNER_ENABLED === "string"
+            && env.SCANNER_ENABLED.trim().toLowerCase() === "true"
+            && scannerReady === true
     });
 }
 
@@ -50,7 +46,8 @@ export function sendFeatureUnavailable(res, feature) {
 
 export function createFeatureGate(feature, features) {
     return (req, res, next) => {
-        if (features[feature] === true) {
+        const currentFeatures = typeof features === "function" ? features() : features;
+        if (currentFeatures[feature] === true) {
             return next();
         }
         return sendFeatureUnavailable(res, feature);

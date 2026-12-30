@@ -67,7 +67,7 @@ export default function Register() {
           unoptimized
           width={407}
           height={166}
-          className="mb-6 h-12 self-start sm:h-14 md:h-16"
+          className="mb-6 h-12 w-auto object-contain self-start sm:h-14 md:h-16"
           src="/IAlogo.png"
           alt="IntelliAccess"
         />

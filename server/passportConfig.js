@@ -17,7 +17,7 @@ passport.deserializeUser(async (internalId, done) => {
   }
   try {
     const result = await pool.query(
-      `SELECT id, username, email, google_id, verified
+      `SELECT id, username, email, google_id, verified, role
        FROM users
        WHERE id = $1
        LIMIT 1`,
