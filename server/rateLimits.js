@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import net from "node:net";
-import { ipKeyGenerator, rateLimit } from "express-rate-limit";
+import { ipKeyGenerator, MemoryStore, rateLimit } from "express-rate-limit";
 import { normalizeEmail } from "./authUtils.js";
 
 const POLICIES = {
@@ -82,7 +82,7 @@ function verificationTokenKey(req) {
     return `verification:${crypto.createHash("sha256").update(token).digest("hex")}`;
 }
 
-function makeLimiter(name, policy, keyGenerator, env, familyWindow) {
+function makeLimiter(name, policy, keyGenerator, env, familyWindow, store = undefined) {
     const suffix = ENV_NAMES[name];
     const windowMs = readPositiveInteger(
         env,
@@ -96,6 +96,7 @@ function makeLimiter(name, policy, keyGenerator, env, familyWindow) {
         windowMs,
         limit,
         keyGenerator,
+        ...(store ? { store } : {}),
         standardHeaders: "draft-8",
         legacyHeaders: false,
         handler(req, res) {
@@ -208,8 +209,21 @@ export function createRateLimiters(env = process.env) {
     const actor = (req) => getRateLimitActorKey(req, env);
     const account = (req) => accountKey(req);
 
-    const create = (name, keyGenerator, family) =>
-        makeLimiter(name, POLICIES[name], keyGenerator, env, windows[family]);
+    const create = (name, keyGenerator, family, store = undefined) =>
+        makeLimiter(name, POLICIES[name], keyGenerator, env, windows[family], store);
+
+    const scanIpStore = new MemoryStore();
+    const scanActorStore = new MemoryStore();
+    const refundScanQuota = async (req) => {
+        // Only called on confirmed internal infrastructure failures (e.g. Chromium
+        // sandbox launch failure). Abuse limiters (scanAbuse) are never refunded.
+        const ip = ipKey(req);
+        const actorKey = actor(req);
+        await Promise.all([
+            Promise.resolve().then(() => scanIpStore.decrement(ip)).catch(() => {}),
+            Promise.resolve().then(() => scanActorStore.decrement(actorKey)).catch(() => {})
+        ]);
+    };
 
     return {
         csrf: create("csrf", ipKey, "auth"),
@@ -234,7 +248,11 @@ export function createRateLimiters(env = process.env) {
             create("domainRequestActor", actor, "domainRequest")
         ],
         scanAbuse: [create("scanAbuseIp", ipKey, "scan"), create("scanAbuseActor", actor, "scan")],
-        scan: [create("scanIp", ipKey, "scan"), create("scanActor", actor, "scan")],
+        scan: [
+            create("scanIp", ipKey, "scan", scanIpStore),
+            create("scanActor", actor, "scan", scanActorStore)
+        ],
+        refundScanQuota,
         ai: [create("aiIp", ipKey, "ai"), create("aiActor", actor, "ai")],
         persist: [create("persistIp", ipKey, "persist"), create("persistActor", actor, "persist")],
         reauthentication: [

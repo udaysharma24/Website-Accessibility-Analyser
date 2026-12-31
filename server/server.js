@@ -8,7 +8,11 @@ import bcrypt from "bcrypt"
 import pool from "./db.js"
 import session from "express-session"
 import { UAParser } from "ua-parser-js"
-import accessibilityTest from "./accessibilityTest.js"
+import accessibilityTest, {
+    BrowserInitializationError,
+    isBrowserInitializationFailure,
+    probeBrowserLaunch
+} from "./accessibilityTest.js"
 import passport from "passport"
 import getaccess_fixes, { getRecommendationCacheModel } from "./AI_accessibilityFixes.js"
 import nodemailer from "nodemailer"
@@ -67,6 +71,12 @@ import {
     UrlSecurityError
 } from "./urlSecurity.js"
 import { startScannerProxy } from "./scannerProxy.js"
+import {
+    buildCloudflareGuardrails,
+    CloudflareBrowserError,
+    getCloudflareBrowserConfig,
+    resolveScannerProvider
+} from "./cloudflareBrowser.js"
 import { createCsrfProtection, createCsrfToken } from "./csrfProtection.js"
 import {
     createRateLimiters,
@@ -141,18 +151,78 @@ async function startserver() {
     let scannerProxy = null;
     let demoHosts = new Set();
     const scannerRequested = process.env.SCANNER_ENABLED?.trim().toLowerCase() === "true";
+    let scannerProvider = "local";
+    let cloudflareConfig = null;
+    const startupProbeRequested = process.env.SCANNER_STARTUP_PROBE?.trim().toLowerCase() === "false"
+        ? false
+        : isProduction;
+    let scannerBrowserReady = false;
+    let scannerUnavailableUntil = 0;
+    const SCANNER_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000;
     if (scannerRequested) {
         try {
+            scannerProvider = resolveScannerProvider(process.env);
             demoHosts = parseApprovedHosts(process.env.SCANNER_APPROVED_HOSTS);
-            scannerProxy = await startScannerProxy({ approvedHosts: demoHosts });
-            console.info("The loopback scanner proxy is ready with administrator-approved hosts.");
+            if (scannerProvider === "cloudflare") {
+                cloudflareConfig = getCloudflareBrowserConfig(process.env);
+                buildCloudflareGuardrails(demoHosts);
+                scannerBrowserReady = true;
+                console.info(
+                    `Cloudflare Browser Run Direct CDP adapter ready (customer-domain scanning ${cloudflareConfig.allowCustomerDomains ? "enabled" : "restricted to demo hosts"}).`
+                );
+            } else {
+                scannerBrowserReady = !startupProbeRequested;
+                scannerProxy = await startScannerProxy({ approvedHosts: demoHosts });
+                console.info("The loopback scanner proxy is ready with administrator-approved hosts.");
+                if (startupProbeRequested) {
+                    const probe = await probeBrowserLaunch({ proxyUrl: scannerProxy.url });
+                    scannerBrowserReady = probe.ready === true;
+                    if (scannerBrowserReady) {
+                        console.info("Sandboxed Chromium startup readiness check passed.");
+                    } else {
+                        scannerUnavailableUntil = Number.POSITIVE_INFINITY;
+                    }
+                }
+            }
         } catch (error) {
+            scannerBrowserReady = false;
             console.error("Scanner startup failed; production scanning remains disabled:", error);
         }
     }
-    const getCurrentDeploymentFeatures = () => getDeploymentFeatures(process.env, {
-        scannerReady: scannerProxy?.isReady() === true
-    });
+    const resolveScannerStatus = () => {
+        if (!scannerRequested) {
+            return "disabled";
+        }
+        if (scannerProvider === "local" && scannerProxy?.isReady() !== true) {
+            return "unavailable";
+        }
+        if (scannerProvider === "cloudflare" && !cloudflareConfig) {
+            return "unavailable";
+        }
+        if (!scannerBrowserReady) {
+            return "unavailable";
+        }
+        if (scannerUnavailableUntil > Date.now()) {
+            return "unavailable";
+        }
+        return "ready";
+    };
+    const isCustomerDomainScanAllowed = (scanPolicy) => {
+        if (scanPolicy?.authorizationType === "environment_demo") {
+            return true;
+        }
+        if (scannerProvider === "cloudflare") {
+            return cloudflareConfig?.allowCustomerDomains === true;
+        }
+        return true;
+    };
+    const getCurrentDeploymentFeatures = () => {
+        const scannerStatus = resolveScannerStatus();
+        return getDeploymentFeatures(process.env, {
+            scannerReady: scannerStatus === "ready",
+            scannerStatus
+        });
+    };
     const deploymentFeatures = getCurrentDeploymentFeatures();
     const emailAuthGate = createFeatureGate("emailAuthEnabled", deploymentFeatures);
     const newScansGate = createFeatureGate("newScansEnabled", getCurrentDeploymentFeatures);
@@ -212,12 +282,28 @@ async function startserver() {
     }));
 
     app.get("/health", async (req, res) => {
+        const scannerStatus = resolveScannerStatus();
+        const scannerInfo = {
+            status: scannerStatus,
+            provider: scannerProvider,
+            customerDomainsEnabled: scannerProvider === "cloudflare"
+                ? cloudflareConfig?.allowCustomerDomains === true
+                : scannerStatus === "ready"
+        };
         try {
             await pool.query("SELECT 1");
-            return res.status(200).json({ status: "ok" });
+            return res.status(200).json({
+                status: "ok",
+                database: "ok",
+                scanner: scannerInfo
+            });
         } catch (error) {
             console.error("Health check database query failed:", error);
-            return res.status(503).json({ status: "unavailable", dependency: "database" });
+            return res.status(503).json({
+                status: "unavailable",
+                dependency: "database",
+                scanner: scannerInfo
+            });
         }
     });
     app.get("/features", (req, res) => {
@@ -225,6 +311,10 @@ async function startserver() {
         const features = getCurrentDeploymentFeatures();
         return res.status(200).json({
             ...features,
+            scannerProvider,
+            customerDomainsEnabled: scannerProvider === "cloudflare"
+                ? cloudflareConfig?.allowCustomerDomains === true
+                : features.newScansEnabled,
             demoHosts: features.newScansEnabled ? [...demoHosts].sort() : []
         });
     });
@@ -488,6 +578,14 @@ async function startserver() {
                 });
             }
 
+            if (!isCustomerDomainScanAllowed(scanPolicy)) {
+                return res.status(403).json({
+                    code: "CUSTOMER_SCANNING_RESTRICTED",
+                    message: "Cloudflare-backed production scanning is currently restricted to approved demonstration websites while final security validation is completed.",
+                    status_code: 403
+                });
+            }
+
             if (inFlightUrlSubmissions.has(actorKey)) {
                 return res.status(409).json({
                     code: "DUPLICATE_AUDIT_IN_PROGRESS",
@@ -694,6 +792,13 @@ async function startserver() {
             throw error;
         }
 
+        if (!isCustomerDomainScanAllowed(scanPolicy)) {
+            return res.status(403).json({
+                code: "CUSTOMER_SCANNING_RESTRICTED",
+                message: "Cloudflare-backed production scanning is currently restricted to approved demonstration websites while final security validation is completed."
+            });
+        }
+
         // Charge the Puppeteer scan quota only after authorization, cache lookup,
         // scanner readiness, busy/duplicate checks, and active grant verification.
         // Once execution starts below, the quota remains consumed even if the scan fails.
@@ -710,17 +815,27 @@ async function startserver() {
         let response = null;
         let reportPersistenceFailed = false;
         try {
-            const proxyHosts = new Set([
-                ...scanPolicy.targetHosts,
-                ...scanPolicy.resourceHosts
-            ]);
-            scanProxy = await startScannerProxy({ approvedHosts: proxyHosts });
-            const report = await accessibilityTest(url, {
-                scanPolicy,
-                proxyUrl: scanProxy.url
-            });
-            await scanProxy.close();
-            scanProxy = null;
+            let report;
+            if (scannerProvider === "cloudflare") {
+                report = await accessibilityTest(url, {
+                    scanPolicy,
+                    provider: "cloudflare",
+                    cloudflareConfig
+                });
+            } else {
+                const proxyHosts = new Set([
+                    ...scanPolicy.targetHosts,
+                    ...scanPolicy.resourceHosts
+                ]);
+                scanProxy = await startScannerProxy({ approvedHosts: proxyHosts });
+                report = await accessibilityTest(url, {
+                    scanPolicy,
+                    proxyUrl: scanProxy.url,
+                    provider: "local"
+                });
+                await scanProxy.close();
+                scanProxy = null;
+            }
             try {
                 await storeAuditReport(pool, access.audit.id, report);
             } catch (error) {
@@ -747,6 +862,39 @@ async function startserver() {
             }
         }
         if (scanError) {
+            if (scanError instanceof CloudflareBrowserError) {
+                await rateLimits.refundScanQuota(req);
+                if (scanError.code === "SCAN_BUSY") {
+                    const retryAfter = scanError.retryAfterSeconds || 20;
+                    res.set("Retry-After", String(retryAfter));
+                    return res.status(429).json({
+                        code: "SCAN_BUSY",
+                        message: scanError.message,
+                        retryAfterSeconds: retryAfter
+                    });
+                }
+                scannerUnavailableUntil = Date.now() + SCANNER_RECOVERY_COOLDOWN_MS;
+                console.error(
+                    `[IntelliAccess] Cloudflare Browser Run failure (${scanError.code}); scan quota refunded and cooldown activated.`
+                );
+                return res.status(scanError.status || 503).json({
+                    code: scanError.code,
+                    message: scanError.message
+                });
+            }
+            const browserInitFailure = scanError instanceof BrowserInitializationError
+                || isBrowserInitializationFailure(scanError);
+            if (browserInitFailure) {
+                await rateLimits.refundScanQuota(req);
+                scannerUnavailableUntil = Date.now() + SCANNER_RECOVERY_COOLDOWN_MS;
+                console.error(
+                    "[IntelliAccess] Accessibility scan aborted due to browser initialization failure; scan quota refunded and cooldown activated."
+                );
+                return res.status(503).json({
+                    code: "BROWSER_INIT_FAILED",
+                    message: "The accessibility scanning engine could not be started right now. This is an IntelliAccess service issue, not a problem with your website."
+                });
+            }
             console.error("Accessibility scan failed:", scanError);
             if (scanError instanceof DomainAuthorizationError
                 || scanError instanceof ScannerConfigurationError

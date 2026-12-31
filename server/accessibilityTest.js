@@ -1,6 +1,11 @@
 import puppeteer from "puppeteer";
 import pkg from "axe-core";
 import {
+    CloudflareBrowserError,
+    createCloudflareBrowserSession,
+    deleteCloudflareBrowserSession
+} from "./cloudflareBrowser.js";
+import {
     createBrowserRequestHandler,
     createScannerLaunchOptions,
     isSafeRedirectHostname,
@@ -11,6 +16,80 @@ import {
 
 const MAX_PAGES_TO_SCAN = 5;
 const MAX_DISCOVERED_LINKS_TO_INSPECT = 100;
+
+export class BrowserInitializationError extends Error {
+    constructor(message = "The accessibility scanning engine could not be initialized.", cause = null) {
+        super(message, cause ? { cause } : undefined);
+        this.name = "BrowserInitializationError";
+        this.code = "BROWSER_INIT_FAILED";
+        this.status = 503;
+        this.isInfrastructureFailure = true;
+    }
+}
+
+export function isBrowserInitializationFailure(error) {
+    if (error instanceof BrowserInitializationError) {
+        return true;
+    }
+    const message = String(error?.message || "");
+    return /Failed to launch the browser process/i.test(message)
+        || /sandbox\/linux\/services\/credentials\.cc/i.test(message)
+        || /No usable sandbox/i.test(message)
+        || /Could not find Chrome/i.test(message)
+        || /Browser was not found at the configured executablePath/i.test(message);
+}
+
+function summarizeLaunchFailure(error) {
+    const raw = String(error?.message || "unknown launch error");
+    if (/credentials\.cc|CLONE_NEWUSER|No usable sandbox|Permission denied \(13\)/i.test(raw)) {
+        return "linux_sandbox_permission_denied";
+    }
+    if (/Could not find Chrome|not found at the configured executablePath|ENOENT/i.test(raw)) {
+        return "browser_executable_missing";
+    }
+    if (/error while loading shared libraries/i.test(raw)) {
+        return "browser_shared_library_missing";
+    }
+    if (/Received signal 6|SIGABRT/i.test(raw)) {
+        return "browser_aborted_during_launch";
+    }
+    return "browser_launch_failed";
+}
+
+export async function probeBrowserLaunch({
+    proxyUrl,
+    timeoutMs = 15000,
+    launch = puppeteer.launch.bind(puppeteer)
+} = {}) {
+    const launchOptions = createScannerLaunchOptions(proxyUrl);
+    let browser = null;
+    try {
+        browser = await launch({
+            ...launchOptions,
+            timeout: timeoutMs
+        });
+        return { ready: true, reason: null };
+    } catch (error) {
+        const reason = summarizeLaunchFailure(error);
+        console.error(
+            `[IntelliAccess] Scanner startup sandbox probe failed (${reason}). New scans remain disabled; authentication and API remain available.`
+        );
+        return {
+            ready: false,
+            reason,
+            error: new BrowserInitializationError(
+                "The accessibility scanning engine could not be initialized on this host.",
+                error
+            )
+        };
+    } finally {
+        if (browser) {
+            await closeBrowserAndWait(browser).catch((closeError) => {
+                console.error("Failed to close browser after readiness probe:", closeError);
+            });
+        }
+    }
+}
 
 function waitForBrowserExit(browserProcess) {
     if (!browserProcess
@@ -68,13 +147,44 @@ export async function closeBrowserAndWait(
     }
 }
 
+export async function closeRemoteBrowser(browser, { closeTimeoutMs = 5000 } = {}) {
+    let closeTimer;
+    try {
+        await Promise.race([
+            browser.close(),
+            new Promise((_resolve, reject) => {
+                closeTimer = setTimeout(
+                    () => reject(new Error("Remote browser close timed out.")),
+                    closeTimeoutMs
+                );
+            })
+        ]);
+    } catch {
+        try {
+            await browser.disconnect?.();
+        } catch {
+            // Remote session will be terminated explicitly via DELETE API.
+        }
+    } finally {
+        clearTimeout(closeTimer);
+    }
+}
+
 export default async function accessibilityTest(website, {
     approvedHosts,
     scanPolicy,
-    proxyUrl
+    proxyUrl,
+    provider = "local",
+    cloudflareConfig = null,
+    connect = puppeteer.connect.bind(puppeteer),
+    createSession = createCloudflareBrowserSession,
+    deleteSession = deleteCloudflareBrowserSession
 } = {}) {
     if (typeof website !== "string") {
         throw new TypeError("A website URL is required.");
+    }
+    if (provider !== "local" && provider !== "cloudflare") {
+        throw new TypeError(`Unsupported scanner provider: ${provider}`);
     }
     const targetHosts = scanPolicy
         ? new Set(scanPolicy.targetHosts)
@@ -107,7 +217,9 @@ export default async function accessibilityTest(website, {
         return Promise.race([operation, timeout]).finally(() => clearTimeout(timer));
     };
 
-    const launchOptions = createScannerLaunchOptions(proxyUrl);
+    const launchOptions = provider === "local"
+        ? createScannerLaunchOptions(proxyUrl)
+        : null;
     const initialDestination = await withinTimeLimit(resolvePublicDestination(
         website,
         undefined,
@@ -117,14 +229,60 @@ export default async function accessibilityTest(website, {
     const { source: axesource } = pkg;
 
     let browser;
+    let remoteSession = null;
     let scanError;
     const blockedMainFrameRedirects = new Set();
     const blockedResourceHosts = new Set();
     try {
-        browser = await puppeteer.launch({
-            ...launchOptions,
-            timeout: Math.min(30000, remainingTime())
-        });
+        if (provider === "cloudflare") {
+            const allowedHosts = new Set([
+                ...(targetHosts instanceof Set ? targetHosts : []),
+                ...(resourceHosts instanceof Set ? resourceHosts : [])
+            ]);
+            remoteSession = await withinTimeLimit(createSession({
+                config: cloudflareConfig,
+                allowedHosts,
+                keepAliveMs: Math.min(90000, Math.max(30000, remainingTime())),
+                timeoutMs: Math.min(20000, remainingTime())
+            }));
+            try {
+                browser = await withinTimeLimit(connect({
+                    browserWSEndpoint: remoteSession.webSocketDebuggerUrl,
+                    headers: {
+                        Authorization: `Bearer ${cloudflareConfig.apiToken}`
+                    }
+                }));
+            } catch (connectError) {
+                console.error(
+                    "[IntelliAccess] Remote Cloudflare CDP connection failed; terminating session."
+                );
+                throw new CloudflareBrowserError(
+                    "BROWSER_INIT_FAILED",
+                    "The accessibility scanning engine could not be connected right now. This is an IntelliAccess service issue, not a problem with your website.",
+                    503,
+                    { cause: connectError }
+                );
+            }
+        } else {
+            try {
+                browser = await puppeteer.launch({
+                    ...launchOptions,
+                    timeout: Math.min(30000, remainingTime())
+                });
+            } catch (launchError) {
+                if (isBrowserInitializationFailure(launchError)) {
+                    const reason = summarizeLaunchFailure(launchError);
+                    console.error(
+                        `[IntelliAccess] Browser launch failed (${reason}); aborting scan without disabling sandbox.`
+                    );
+                    throw new BrowserInitializationError(
+                        "The accessibility scanning engine could not be started right now. This is an IntelliAccess service issue, not a problem with your website.",
+                        launchError
+                    );
+                }
+                throw launchError;
+            }
+        }
 
         const page = await browser.newPage();
         page.setDefaultTimeout(15000);
@@ -278,14 +436,24 @@ export default async function accessibilityTest(website, {
         throw error;
     } finally {
         if (browser) {
-            try {
-                await closeBrowserAndWait(browser);
-            } catch (closeError) {
-                console.error("Failed to close Puppeteer browser:", closeError);
-                if (!scanError) {
-                    throw closeError;
+            if (provider === "cloudflare") {
+                await closeRemoteBrowser(browser);
+            } else {
+                try {
+                    await closeBrowserAndWait(browser);
+                } catch (closeError) {
+                    console.error("Failed to close Puppeteer browser:", closeError);
+                    if (!scanError) {
+                        throw closeError;
+                    }
                 }
             }
+        }
+        if (remoteSession) {
+            await deleteSession({
+                config: cloudflareConfig,
+                sessionId: remoteSession.sessionId
+            });
         }
     }
 }
