@@ -40,6 +40,7 @@ import {
     destroySession,
     establishLoginSession,
     getSessionCookieClearOptions,
+    getSessionCookieOptions,
     transitionToGuestSession
 } from "./sessionAuth.js"
 import {
@@ -67,7 +68,11 @@ import {
 } from "./urlSecurity.js"
 import { startScannerProxy } from "./scannerProxy.js"
 import { createCsrfProtection, createCsrfToken } from "./csrfProtection.js"
-import { createRateLimiters } from "./rateLimits.js"
+import {
+    createRateLimiters,
+    getRateLimitActorKey,
+    runLimiters
+} from "./rateLimits.js"
 import { getCachedRecommendations } from "./recommendationCache.js"
 import { methodNotAllowed } from "./httpMethodGuard.js"
 import {
@@ -95,6 +100,17 @@ dotenv.config({ path: path.join(__dirname, ".env") });
 const app= express()
 const port= process.env.PORT || 3001
 let scanInProgress = false
+let activeScanOwner = null
+let activeScanAuditId = null
+const inFlightUrlSubmissions = new Set()
+
+function formatUrlSecurityPayload(error) {
+    return {
+        code: error.code,
+        message: error.message,
+        ...(error.details && typeof error.details === "object" ? error.details : {})
+    };
+}
 
 function saveSession(req) {
     return new Promise((resolve, reject) => {
@@ -148,6 +164,7 @@ async function startserver() {
     app.use(cookieParser())
     app.use(express.json({ limit: "64kb" }))
     app.use(express.urlencoded({ extended: false, limit: "16kb", parameterLimit: 100 }))
+    const sessionCookieOptions = getSessionCookieOptions(isProduction, process.env);
     app.use(session({
         store: new PgSession({
             pool: pool,
@@ -157,12 +174,7 @@ async function startserver() {
         secret: process.env.SESSION_SECRET,
         resave: false,
         saveUninitialized: false,
-        cookie: {
-            maxAge: 1000 * 60 * 60 * 24, // 1 day
-            secure: isProduction,
-            httpOnly: true,              // prevent JS access
-            sameSite: isProduction ? "none" : "lax",
-        },
+        cookie: sessionCookieOptions,
     }));
     await import("./passportConfig.js");
     app.use(passport.initialize())
@@ -422,7 +434,9 @@ async function startserver() {
             .status(202)
             .json({ message: VERIFICATION_RESEND_RESPONSE_MESSAGE });
     }));
-    app.post("/url_input", ...rateLimits.urlSubmission, newScansGate, async(req, res)=>{
+    app.post("/url_input", ...rateLimits.urlAbuse, newScansGate, async(req, res)=>{
+        const actorKey = getRateLimitActorKey(req, process.env);
+        let submissionLockHeld = false;
         try {
             const identity = sessionAuthFailure(req, res);
             if (!identity) {
@@ -445,8 +459,7 @@ async function startserver() {
                     throw error;
                 }
                 return res.status(error.status).json({
-                    code: error.code,
-                    message: error.message,
+                    ...formatUrlSecurityPayload(error),
                     status_code: error.status
                 });
             }
@@ -470,11 +483,19 @@ async function startserver() {
                     throw error;
                 }
                 return res.status(error.status).json({
-                    code: error.code,
-                    message: error.message,
+                    ...formatUrlSecurityPayload(error),
                     status_code: error.status
                 });
             }
+
+            if (inFlightUrlSubmissions.has(actorKey)) {
+                return res.status(409).json({
+                    code: "DUPLICATE_AUDIT_IN_PROGRESS",
+                    message: "Another audit submission from your account is already being checked. Please wait for it to finish."
+                });
+            }
+            inFlightUrlSubmissions.add(actorKey);
+            submissionLockHeld = true;
 
             const url = parsedUrl.toString();
             const start = Date.now();
@@ -492,10 +513,7 @@ async function startserver() {
                     });
                 }
                 if (error instanceof UrlSecurityError) {
-                    return res.status(error.status).json({
-                        code: error.code,
-                        message: error.message
-                    });
+                    return res.status(error.status).json(formatUrlSecurityPayload(error));
                 }
                 console.error("Target website request failed:", error);
                 return res.status(502).json({
@@ -503,6 +521,15 @@ async function startserver() {
                     message: "The target website could not be reached."
                 });
             }
+
+            // Charge the resource-consuming audit submission quota only after
+            // authentication, CSRF, URL validation, domain grant verification,
+            // and redirect authorization have all succeeded.
+            const quotaAllowed = await runLimiters(rateLimits.urlSubmission, req, res);
+            if (!quotaAllowed) {
+                return;
+            }
+
             const end = Date.now();
             const useragent= req.headers['user-agent']
             const parser= new UAParser(useragent)
@@ -542,6 +569,10 @@ async function startserver() {
                 code: "AUDIT_CREATE_FAILED",
                 message: "The audit request could not be saved."
             });
+        } finally {
+            if (submissionLockHeld) {
+                inFlightUrlSubmissions.delete(actorKey);
+            }
         }
     })
     app.post("/analytics", ...rateLimits.persist, async(req, res)=>{
@@ -576,7 +607,7 @@ async function startserver() {
     app.post("/logout", noStore, asyncRoute(async(req, res)=>{
         try {
             await destroySession(req);
-            res.clearCookie("connect.sid", getSessionCookieClearOptions(isProduction));
+            res.clearCookie("connect.sid", getSessionCookieClearOptions(isProduction, process.env));
             return res.status(204).end();
         } catch (error) {
             console.error("Error destroying session:", error);
@@ -607,7 +638,7 @@ async function startserver() {
         "/analytics_back",
         methodNotAllowed("POST", "Start an accessibility scan with POST /analytics_back.")
     );
-    app.post("/analytics_back", ...rateLimits.scan, asyncRoute(async(req, res)=>{
+    app.post("/analytics_back", ...rateLimits.scanAbuse, asyncRoute(async(req, res)=>{
         const auditId = req.body?.audit_id || req.session?.audit_id;
         const access = await authorizeAudit(pool, req, auditId);
         if (!access.allowed) {
@@ -624,28 +655,61 @@ async function startserver() {
         if (!getCurrentDeploymentFeatures().newScansEnabled) {
             return sendFeatureUnavailable(res, "newScansEnabled");
         }
+        const actorKey = getRateLimitActorKey(req, process.env);
         if (scanInProgress) {
+            if (activeScanOwner === actorKey
+                || activeScanAuditId === String(access.audit.id)) {
+                return res.status(409).json({
+                    code: "DUPLICATE_AUDIT_IN_PROGRESS",
+                    message: "This audit is already in progress. Please wait for it to finish."
+                });
+            }
             res.set("Retry-After", "10");
             return res.status(429).json({
                 code: "SCAN_BUSY",
-                message: "Another accessibility scan is running. Please retry manually.",
+                message: "Another accessibility scan is running. Please retry shortly.",
                 retryAfterSeconds: 10
             });
         }
 
-        scanInProgress = true;
-        let scanProxy = null;
-        let scanError = null;
-        let response = null;
-        let reportPersistenceFailed = false;
+        let scanPolicy;
         try {
-            const scanPolicy = await getScanPolicy(pool, {
+            scanPolicy = await getScanPolicy(pool, {
                 targetUrl: url,
                 userId: access.identity.kind === "authenticated"
                     ? access.identity.userId
                     : null,
                 demoHosts
             });
+        } catch (error) {
+            if (error instanceof DomainAuthorizationError
+                || error instanceof ScannerConfigurationError
+                || error instanceof UrlSecurityError) {
+                return res.status(error.status).json(
+                    error instanceof UrlSecurityError
+                        ? formatUrlSecurityPayload(error)
+                        : { code: error.code, message: error.message }
+                );
+            }
+            throw error;
+        }
+
+        // Charge the Puppeteer scan quota only after authorization, cache lookup,
+        // scanner readiness, busy/duplicate checks, and active grant verification.
+        // Once execution starts below, the quota remains consumed even if the scan fails.
+        const scanQuotaAllowed = await runLimiters(rateLimits.scan, req, res);
+        if (!scanQuotaAllowed) {
+            return;
+        }
+
+        scanInProgress = true;
+        activeScanOwner = actorKey;
+        activeScanAuditId = String(access.audit.id);
+        let scanProxy = null;
+        let scanError = null;
+        let response = null;
+        let reportPersistenceFailed = false;
+        try {
             const proxyHosts = new Set([
                 ...scanPolicy.targetHosts,
                 ...scanPolicy.resourceHosts
@@ -678,6 +742,8 @@ async function startserver() {
                 console.error("Failed to close the per-scan loopback proxy:", error);
             } finally {
                 scanInProgress = false;
+                activeScanOwner = null;
+                activeScanAuditId = null;
             }
         }
         if (scanError) {
@@ -685,10 +751,11 @@ async function startserver() {
             if (scanError instanceof DomainAuthorizationError
                 || scanError instanceof ScannerConfigurationError
                 || scanError instanceof UrlSecurityError) {
-                return res.status(scanError.status).json({
-                    code: scanError.code,
-                    message: scanError.message
-                });
+                return res.status(scanError.status).json(
+                    scanError instanceof UrlSecurityError
+                        ? formatUrlSecurityPayload(scanError)
+                        : { code: scanError.code, message: scanError.message }
+                );
             }
             if (scanError instanceof AuditReportConflictError) {
                 return res.status(409).json({
@@ -898,7 +965,7 @@ async function startserver() {
             requests: await listCustomerDomainRequests(pool, customer.userId)
         });
     }));
-    app.post("/domain-requests", noStore, ...rateLimits.urlSubmission, asyncRoute(async(req, res) => {
+    app.post("/domain-requests", noStore, ...rateLimits.domainRequest, asyncRoute(async(req, res) => {
         const customer = getAuthenticatedCustomer(req);
         if (!customer.allowed) {
             return res.status(customer.status).json({

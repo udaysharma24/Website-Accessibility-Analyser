@@ -182,20 +182,51 @@ export default function DomainApprovalRequests({ sessionStatus, unauthorizedHost
         )}
         {requests.length > 0 && (
           <ul className="mt-2 space-y-2">
-            {requests.map((request) => (
-              <li key={request.id} className="rounded-lg border border-slate-700 bg-slate-900/70 p-3 text-sm">
-                <p className="font-semibold text-white">{request.hostname} · {request.requested_scope}</p>
-                <p className="mt-1 text-slate-300">
-                  {statusLabels[request.status] || request.status}
-                  {request.submitted_at
-                    ? ` · ${new Date(request.submitted_at).toLocaleDateString()}`
-                    : ''}
-                </p>
-                {request.administrator_remarks && (
-                  <p className="mt-1 text-slate-200">Administrator note: {request.administrator_remarks}</p>
-                )}
-              </li>
-            ))}
+            {requests.map((request) => {
+              const isApproved = request.status === 'approved';
+              const hasGrantState = typeof request.grant_active === 'boolean';
+              const grantInactive = isApproved && hasGrantState && !request.grant_active;
+              const statusText = isApproved
+                ? (hasGrantState
+                  ? (request.grant_active
+                    ? 'Approved · Active grant'
+                    : 'Approved · Grant inactive')
+                  : 'Approved')
+                : (statusLabels[request.status] || request.status);
+              const statusClass = isApproved && !grantInactive
+                ? 'text-emerald-300'
+                : grantInactive
+                  ? 'text-amber-200'
+                  : request.status === 'revoked'
+                    ? 'text-rose-300'
+                    : 'text-slate-300';
+              return (
+                <li key={request.id} className="rounded-lg border border-slate-700 bg-slate-900/70 p-3 text-sm">
+                  <p className="font-semibold text-white">{request.hostname} · {request.requested_scope}</p>
+                  <p className={`mt-1 ${statusClass}`}>
+                    {statusText}
+                    {request.reviewed_at
+                      ? ` · Reviewed ${new Date(request.reviewed_at).toLocaleDateString()}`
+                      : request.submitted_at
+                        ? ` · Submitted ${new Date(request.submitted_at).toLocaleDateString()}`
+                        : ''}
+                  </p>
+                  {grantInactive && (
+                    <p className="mt-1 text-xs text-amber-100">
+                      Your request is marked approved, but its active scanning permission is missing or inactive. Please contact Team IntelliAccess.
+                    </p>
+                  )}
+                  {request.status === 'revoked' && (
+                    <p className="mt-1 text-xs text-rose-200">
+                      Scanning permission has been revoked. Submit a new request if you need access again.
+                    </p>
+                  )}
+                  {request.administrator_remarks && (
+                    <p className="mt-1 text-slate-200">Administrator note: {request.administrator_remarks}</p>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

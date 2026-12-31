@@ -1,10 +1,8 @@
-const configuredApiUrl = process.env.NEXT_PUBLIC_API_URL;
-const fallbackApiUrl =
-  process.env.NODE_ENV === "development"
-    ? "http://localhost:3001"
-    : "https://intelliaccess.onrender.com";
+const configuredApiUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
 
-export const API_URL = (configuredApiUrl || fallbackApiUrl).replace(/\/+$/, "");
+// Default to the same-origin Next.js API proxy so session cookies are strictly
+// first-party across desktop and mobile browsers (even with third-party cookies blocked).
+export const API_URL = (configuredApiUrl || "/api/backend").replace(/\/+$/, "");
 
 async function request(url, options) {
   let response;
@@ -47,10 +45,35 @@ async function responseJson(response) {
     error.retryAfterSeconds = data?.retryAfterSeconds
       || Number(response.headers.get("Retry-After"))
       || null;
+    error.redirectHostname = typeof data?.redirectHostname === "string"
+      ? data.redirectHostname
+      : null;
+    error.originalHostname = typeof data?.originalHostname === "string"
+      ? data.originalHostname
+      : null;
+    error.blockedResourceHosts = Array.isArray(data?.blockedResourceHosts)
+      ? data.blockedResourceHosts.filter((host) => typeof host === "string")
+      : null;
     throw error;
   }
 
   return data;
+}
+
+export function formatRetryDuration(rawSeconds) {
+  const totalSeconds = Math.max(1, Math.ceil(Number(rawSeconds) || 0));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts = [];
+  if (hours > 0) parts.push(`${hours} ${hours === 1 ? "hour" : "hours"}`);
+  if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? "minute" : "minutes"}`);
+  if (seconds > 0 || parts.length === 0) {
+    parts.push(`${seconds} ${seconds === 1 ? "second" : "seconds"}`);
+  }
+  if (parts.length === 1) return parts[0];
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+  return `${parts[0]}, ${parts[1]} and ${parts[2]}`;
 }
 
 export const ACCOUNT_SESSION_STORAGE_KEYS = [

@@ -84,7 +84,44 @@ export async function getScanPolicy(pool, {
     const targetGrants = result.rows
         .filter((grant) => grant.scope === "target")
         .map((grant) => grant.hostname);
+    const resourceGrants = result.rows
+        .filter((grant) => grant.scope === "resource")
+        .map((grant) => grant.hostname);
     if (!targetGrants.includes(targetHostname)) {
+        const requestStatusResult = await pool.query(
+            `SELECT request_row.status, grant_row.id AS grant_id, grant_row.revoked_at
+             FROM customer_domain_requests AS request_row
+             LEFT JOIN customer_domain_grants AS grant_row
+               ON grant_row.request_id = request_row.id
+             WHERE request_row.requesting_user_id = $1
+               AND request_row.hostname = $2
+               AND request_row.requested_scope = 'target'
+             ORDER BY request_row.submitted_at DESC, request_row.id DESC
+             LIMIT 1`,
+            [userId, targetHostname]
+        );
+        const latestRequest = requestStatusResult?.rows?.[0];
+        if (latestRequest?.status === "approved") {
+            throw new DomainAuthorizationError(
+                "DOMAIN_GRANT_INACTIVE",
+                "This domain request is marked approved, but its active scanning permission is missing or inactive. Please contact Team IntelliAccess.",
+                403
+            );
+        }
+        if (latestRequest?.status === "revoked") {
+            throw new DomainAuthorizationError(
+                "DOMAIN_GRANT_REVOKED",
+                "Scanning permission for this domain has been revoked. Submit a new domain approval request if you need access again.",
+                403
+            );
+        }
+        if (resourceGrants.includes(targetHostname)) {
+            throw new DomainAuthorizationError(
+                "DOMAIN_NOT_APPROVED",
+                "This hostname is approved only as a supporting resource, not as a website to scan. Submit a website-to-scan approval request to audit it.",
+                403
+            );
+        }
         throw new DomainAuthorizationError(
             "DOMAIN_NOT_APPROVED",
             "This website is not approved for your account. Request domain approval before scanning it.",
@@ -92,9 +129,6 @@ export async function getScanPolicy(pool, {
         );
     }
 
-    const resourceGrants = result.rows
-        .filter((grant) => grant.scope === "resource")
-        .map((grant) => grant.hostname);
     return freezePolicy(
         targetGrants,
         [targetHostname, ...resourceGrants],
@@ -188,11 +222,23 @@ export async function createDomainRequest(pool, userId, input) {
 
 export async function listCustomerDomainRequests(pool, userId) {
     const result = await pool.query(
-        `SELECT id, company_name, hostname, justification, requested_scope, status,
-                submitted_at, reviewed_at, administrator_remarks
-         FROM customer_domain_requests
-         WHERE requesting_user_id = $1
-         ORDER BY submitted_at DESC
+        `SELECT request_row.id,
+                request_row.company_name,
+                request_row.hostname,
+                request_row.justification,
+                request_row.requested_scope,
+                request_row.status,
+                request_row.submitted_at,
+                request_row.reviewed_at,
+                request_row.administrator_remarks,
+                (grant_row.id IS NOT NULL AND grant_row.revoked_at IS NULL) AS grant_active,
+                grant_row.granted_at AS grant_granted_at,
+                grant_row.revoked_at AS grant_revoked_at
+         FROM customer_domain_requests AS request_row
+         LEFT JOIN customer_domain_grants AS grant_row
+           ON grant_row.request_id = request_row.id
+         WHERE request_row.requesting_user_id = $1
+         ORDER BY request_row.submitted_at DESC
          LIMIT 100`,
         [userId]
     );

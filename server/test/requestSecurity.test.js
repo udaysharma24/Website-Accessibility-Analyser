@@ -4,7 +4,7 @@ import { test } from "node:test";
 import express from "express";
 import { createCsrfProtection, createCsrfToken } from "../csrfProtection.js";
 import { methodNotAllowed } from "../httpMethodGuard.js";
-import { createRateLimiters, RATE_LIMIT_DEFAULTS } from "../rateLimits.js";
+import { createRateLimiters, RATE_LIMIT_DEFAULTS, runLimiters } from "../rateLimits.js";
 
 const testOrigin = "https://client.example";
 const testSecret = "test-only-session-secret";
@@ -193,4 +193,101 @@ test("legacy GET scan handler returns 405 and advertises POST", async (t) => {
     assert.equal(response.status, 405);
     assert.equal(response.headers.get("Allow"), "POST");
     assert.equal(body.code, "METHOD_NOT_ALLOWED");
+});
+
+test("pre-validation rejections do not consume post-validation audit quota", async (t) => {
+    const limiters = createRateLimiters({
+        RATE_LIMIT_URL_WINDOW_MS: "60000",
+        RATE_LIMIT_URL_ABUSE_IP_MAX: "10",
+        RATE_LIMIT_URL_ABUSE_ACTOR_MAX: "10",
+        RATE_LIMIT_URL_IP_MAX: "5",
+        RATE_LIMIT_URL_ACTOR_MAX: "1"
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+        req.sessionID = "sess-a";
+        req.user = { id: "17" };
+        next();
+    });
+    app.post("/url_input", ...limiters.urlAbuse, async (req, res) => {
+        if (!req.body?.valid) {
+            return res.status(403).json({ code: "DOMAIN_NOT_APPROVED" });
+        }
+        const allowed = await runLimiters(limiters.urlSubmission, req, res);
+        if (!allowed) return;
+        return res.status(200).json({ ok: true });
+    });
+    const baseUrl = await startTestServer(t, app);
+    const post = (valid) => fetch(`${baseUrl}/url_input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ valid })
+    });
+
+    // Repeated rejected submissions must not burn the 1-per-window audit quota.
+    assert.equal((await post(false)).status, 403);
+    assert.equal((await post(false)).status, 403);
+    assert.equal((await post(false)).status, 403);
+    // First valid submission succeeds.
+    assert.equal((await post(true)).status, 200);
+    // Second valid submission hits the post-validation audit quota.
+    assert.equal((await post(true)).status, 429);
+});
+
+test("two customers sharing an IP retain separate account-level quotas behind the proxy", async (t) => {
+    const limiters = createRateLimiters({
+        INTERNAL_PROXY_SECRET: "shared-proxy-secret",
+        RATE_LIMIT_URL_WINDOW_MS: "60000",
+        RATE_LIMIT_URL_IP_MAX: "4",
+        RATE_LIMIT_URL_ACTOR_MAX: "1"
+    });
+    const app = express();
+    app.use((req, _res, next) => {
+        req.sessionID = req.get("X-Test-Session");
+        req.user = { id: req.get("X-Test-User") };
+        next();
+    });
+    app.post("/url_input", async (req, res) => {
+        const allowed = await runLimiters(limiters.urlSubmission, req, res);
+        if (!allowed) return;
+        return res.status(200).end();
+    });
+    const baseUrl = await startTestServer(t, app);
+    const post = (user, session) => fetch(`${baseUrl}/url_input`, {
+        method: "POST",
+        headers: {
+            "X-IntelliAccess-Proxy-Secret": "shared-proxy-secret",
+            "X-IntelliAccess-Client-IP": "203.0.113.25",
+            "X-Test-User": user,
+            "X-Test-Session": session
+        }
+    });
+
+    assert.equal((await post("17", "s1")).status, 200);
+    assert.equal((await post("18", "s2")).status, 200);
+    assert.equal((await post("17", "s1")).status, 429);
+    assert.equal((await post("18", "s2")).status, 429);
+});
+
+test("early abuse limiter stops repeated rejected floods", async (t) => {
+    const limiters = createRateLimiters({
+        RATE_LIMIT_URL_WINDOW_MS: "60000",
+        RATE_LIMIT_URL_ABUSE_IP_MAX: "10",
+        RATE_LIMIT_URL_ABUSE_ACTOR_MAX: "2"
+    });
+    const app = express();
+    app.use((req, _res, next) => {
+        req.sessionID = "flood-sess";
+        next();
+    });
+    app.post("/url_input", ...limiters.urlAbuse, (_req, res) => {
+        res.status(403).json({ code: "DOMAIN_NOT_APPROVED" });
+    });
+    const baseUrl = await startTestServer(t, app);
+    const post = () => fetch(`${baseUrl}/url_input`, { method: "POST" });
+
+    assert.equal((await post()).status, 403);
+    assert.equal((await post()).status, 403);
+    assert.equal((await post()).status, 429);
 });

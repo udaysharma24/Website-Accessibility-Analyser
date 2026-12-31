@@ -196,9 +196,79 @@ test("Node preflight rejects redirects to domains outside the administrator allo
                 return { statusCode: 302, location: "https://example.com.attacker.com/" };
             }
         }),
-        { code: "DOMAIN_NOT_APPROVED" }
+        (error) => {
+            assert.equal(error.code, "REDIRECT_NOT_APPROVED");
+            assert.equal(error.status, 403);
+            assert.equal(error.details?.redirectHostname, "example.com.attacker.com");
+            assert.equal(error.details?.originalHostname, "example.com");
+            return true;
+        }
     );
     assert.equal(requestCount, 1);
+});
+
+test("approved apex hostname redirecting to unauthorized www hostname returns REDIRECT_NOT_APPROVED", async () => {
+    let requestCount = 0;
+    await assert.rejects(
+        fetchPublicUrl("https://example.com/", {
+            resolver: publicResolver,
+            approvedHosts: new Set(["example.com"]),
+            request: async () => {
+                requestCount += 1;
+                return { statusCode: 301, location: "https://www.example.com/" };
+            }
+        }),
+        (error) => {
+            assert.equal(error.code, "REDIRECT_NOT_APPROVED");
+            assert.equal(error.status, 403);
+            assert.equal(error.details?.redirectHostname, "www.example.com");
+            assert.equal(error.details?.originalHostname, "example.com");
+            assert.match(error.message, /www\.example\.com/);
+            return true;
+        }
+    );
+    assert.equal(requestCount, 1);
+});
+
+test("browser request interception reports blocked redirects and subresources via onBlocked", async () => {
+    const blocked = [];
+    const handler = createBrowserRequestHandler({
+        targetHosts: new Set(["site.example.com"]),
+        resourceHosts: new Set(["site.example.com"]),
+        onBlocked: (entry) => blocked.push(entry)
+    });
+    const makeRequest = (url, mainFrame) => {
+        const request = {
+            redirectChain: () => [],
+            url: () => url,
+            isInterceptResolutionHandled: () => false,
+            isNavigationRequest: () => mainFrame,
+            frame: () => ({ parentFrame: () => null }),
+            continue: async () => { request.continued = true; },
+            abort: async () => { request.aborted = true; }
+        };
+        return request;
+    };
+
+    const redirectReq = makeRequest("https://www.site.example.com/", true);
+    const resourceReq = makeRequest("https://cdn.example.net/app.js", false);
+    await handler(redirectReq);
+    await handler(resourceReq);
+
+    assert.equal(redirectReq.aborted, true);
+    assert.equal(resourceReq.aborted, true);
+    assert.deepEqual(blocked, [
+        {
+            url: "https://www.site.example.com/",
+            isMainFrameNavigation: true,
+            code: "DOMAIN_NOT_APPROVED"
+        },
+        {
+            url: "https://cdn.example.net/app.js",
+            isMainFrameNavigation: false,
+            code: "DOMAIN_NOT_APPROVED"
+        }
+    ]);
 });
 
 test("Node fetch enforces a finite redirect limit", async () => {
