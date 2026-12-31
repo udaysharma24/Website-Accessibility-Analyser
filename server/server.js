@@ -77,6 +77,10 @@ import {
     getCloudflareBrowserConfig,
     resolveScannerProvider
 } from "./cloudflareBrowser.js"
+import {
+    getPinnedFetchLimits,
+    shouldEnableCloudflarePinnedFetch
+} from "./cdpPinnedFetch.js"
 import { createCsrfProtection, createCsrfToken } from "./csrfProtection.js"
 import {
     createRateLimiters,
@@ -153,6 +157,8 @@ async function startserver() {
     const scannerRequested = process.env.SCANNER_ENABLED?.trim().toLowerCase() === "true";
     let scannerProvider = "local";
     let cloudflareConfig = null;
+    const pinnedFetchEnabled = shouldEnableCloudflarePinnedFetch(process.env);
+    const pinnedFetchLimits = getPinnedFetchLimits(process.env);
     const startupProbeRequested = process.env.SCANNER_STARTUP_PROBE?.trim().toLowerCase() === "false"
         ? false
         : isProduction;
@@ -166,10 +172,17 @@ async function startserver() {
             if (scannerProvider === "cloudflare") {
                 cloudflareConfig = getCloudflareBrowserConfig(process.env);
                 buildCloudflareGuardrails(demoHosts);
-                scannerBrowserReady = true;
-                console.info(
-                    `Cloudflare Browser Run Direct CDP adapter ready (customer-domain scanning ${cloudflareConfig.allowCustomerDomains ? "enabled" : "restricted to demo hosts"}).`
-                );
+                if (cloudflareConfig.allowCustomerDomains && !pinnedFetchEnabled) {
+                    scannerBrowserReady = false;
+                    console.error(
+                        "[IntelliAccess] Refusing to enable Cloudflare customer-domain scanning without Render-pinned CDP fetch fulfillment (CLOUDFLARE_PINNED_FETCH=true)."
+                    );
+                } else {
+                    scannerBrowserReady = true;
+                    console.info(
+                        `Cloudflare Browser Run Direct CDP adapter ready (pinnedFetch=${pinnedFetchEnabled}, customer-domain scanning ${cloudflareConfig.allowCustomerDomains ? "enabled" : "restricted to demo hosts"}).`
+                    );
+                }
             } else {
                 scannerBrowserReady = !startupProbeRequested;
                 scannerProxy = await startScannerProxy({ approvedHosts: demoHosts });
@@ -212,7 +225,7 @@ async function startserver() {
             return true;
         }
         if (scannerProvider === "cloudflare") {
-            return cloudflareConfig?.allowCustomerDomains === true;
+            return cloudflareConfig?.allowCustomerDomains === true && pinnedFetchEnabled === true;
         }
         return true;
     };
@@ -286,8 +299,9 @@ async function startserver() {
         const scannerInfo = {
             status: scannerStatus,
             provider: scannerProvider,
+            pinnedFetchEnabled: scannerProvider === "cloudflare" ? pinnedFetchEnabled : false,
             customerDomainsEnabled: scannerProvider === "cloudflare"
-                ? cloudflareConfig?.allowCustomerDomains === true
+                ? (cloudflareConfig?.allowCustomerDomains === true && pinnedFetchEnabled === true)
                 : scannerStatus === "ready"
         };
         try {
@@ -312,8 +326,9 @@ async function startserver() {
         return res.status(200).json({
             ...features,
             scannerProvider,
+            pinnedFetchEnabled: scannerProvider === "cloudflare" ? pinnedFetchEnabled : false,
             customerDomainsEnabled: scannerProvider === "cloudflare"
-                ? cloudflareConfig?.allowCustomerDomains === true
+                ? (cloudflareConfig?.allowCustomerDomains === true && pinnedFetchEnabled === true)
                 : features.newScansEnabled,
             demoHosts: features.newScansEnabled ? [...demoHosts].sort() : []
         });
@@ -820,7 +835,9 @@ async function startserver() {
                 report = await accessibilityTest(url, {
                     scanPolicy,
                     provider: "cloudflare",
-                    cloudflareConfig
+                    cloudflareConfig,
+                    pinnedFetchEnabled,
+                    pinnedFetchLimits
                 });
             } else {
                 const proxyHosts = new Set([
