@@ -9,7 +9,7 @@ import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon } from "lucide-react";
 import { useRouter, useSearchParams } from 'next/navigation';
 import PrintReport from "@/components/PrintReport";
 import AdminDashboardLink from "@/components/AdminDashboardLink";
-import { API_URL, fetchJson } from "@/lib/api";
+import { API_URL, fetchJson, performLogout } from "@/lib/api";
 
 const poppins = Poppins({
   subsets: ['latin'],
@@ -43,46 +43,119 @@ function AnalyticsContent() {
   };
   const [audit, setaudit] = useState(null);
   const [loading, setloading] = useState(true);
+  const [reportStatus, setReportStatus] = useState("idle");
+  const [aiStatus, setAiStatus] = useState("idle");
+  const [retryingAi, setRetryingAi] = useState(false);
   const [score, setscore] = useState(0);
   const [fixesdata, setfixesdata] = useState(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [errorAction, setErrorAction] = useState({ href: "/url_input", label: "Start a new audit" });
   const [warningMessage, setWarningMessage] = useState("");
-  const scanstarted = useRef(false);
+  const lastAuditKey = useRef("");
   const router = useRouter();
   const searchParams = useSearchParams();
   const [url, seturl] = useState("");
+  const [auditId, setAuditId] = useState("");
+  const [isAuthenticated, setIsAuthenticated] = useState(null);
   const [generatedAt, setGeneratedAt] = useState("");
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setGeneratedAt(new Date().toLocaleString());
+      setGeneratedAt(
+        new Intl.DateTimeFormat(undefined, {
+          year: "numeric",
+          month: "long",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          timeZoneName: "short"
+        }).format(new Date())
+      );
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
 
-  async function handlelogout() {
-    try {
-      await fetchJson(`${API_URL}/logout`, {
-        method: "POST",
-        credentials: "include"
+  useEffect(() => {
+    let active = true;
+    fetchJson(`${API_URL}/urlinput`, { credentials: "include", cache: "no-store" })
+      .then((session) => {
+        if (active) setIsAuthenticated(session?.authenticated === true);
+      })
+      .catch(() => {
+        if (active) setIsAuthenticated(null);
       });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handlelogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await performLogout();
+      setaudit(null);
+      setfixesdata(null);
+      setReportStatus("idle");
+      setAiStatus("idle");
+      router.replace("/login");
     } catch (error) {
       console.error("Logout request failed:", error);
-      window.alert(error.message);
+      window.alert(error?.message || "Sign-out could not be completed. Please try again.");
+    } finally {
+      setLoggingOut(false);
     }
-    router.push("/login");
+  }
+
+  async function handleRetryAi() {
+    const audit_id_param = searchParams.get('audit_id');
+    const urlParam = searchParams.get('url');
+    if (retryingAi || !audit_id_param || reportStatus !== "ready") return;
+    setRetryingAi(true);
+    setAiStatus("loading");
+    setWarningMessage("");
+    try {
+      const recommendations = await fetchJson(`${API_URL}/analytics/recommendations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audit_id: audit_id_param }),
+        credentials: "include"
+      });
+      const fixes = Array.isArray(recommendations?.fixes) ? recommendations.fixes : null;
+      if (!fixes) {
+        throw new Error("AI recommendations returned an invalid response.");
+      }
+      setfixesdata(fixes);
+      setAiStatus("ready");
+      if (Array.isArray(recommendations?.warnings) && recommendations.warnings.length > 0) {
+        setWarningMessage(recommendations.warnings.join(" "));
+      }
+      if (urlParam && sessionStorage.getItem("auditId") === audit_id_param) {
+        sessionStorage.setItem("auditFixes", JSON.stringify(fixes));
+      }
+    } catch (error) {
+      console.warn("AI recommendations retry failed:", error);
+      setAiStatus("error");
+      setWarningMessage("Accessibility results are available, but AI recommendations could not be loaded.");
+    } finally {
+      setRetryingAi(false);
+    }
   }
 
   useEffect(() => {
+    const urlParam = searchParams.get('url');
+    const audit_id_param = searchParams.get('audit_id');
+    const auditKey = `${urlParam || ""}|${audit_id_param || ""}`;
+    if (lastAuditKey.current === auditKey) return;
+    lastAuditKey.current = auditKey;
+
     async function fullAuditFlow() {
       let prev1 = 0;
       let prev2 = 0;
       let prev3 = 0;
       let prev4 = 0;
       let totalScore = 0;
-      const urlParam = searchParams.get('url');
-      const audit_id_param = searchParams.get('audit_id');
       const savedurl = sessionStorage.getItem("auditurl");
       const savedAuditId = sessionStorage.getItem("auditId");
       const savedScore = sessionStorage.getItem("auditScore");
@@ -90,9 +163,16 @@ function AnalyticsContent() {
       const savedAudit = sessionStorage.getItem("auditTable");
       const savedFixes = sessionStorage.getItem("auditFixes");
 
-      if (scanstarted.current) return;
-      scanstarted.current = true;
       setloading(true);
+      setReportStatus("loading");
+      setAiStatus("idle");
+      setaudit(null);
+      setfixesdata(null);
+      setscore(0);
+      setcritical(0);
+      setserious(0);
+      setmoderate(0);
+      setminor(0);
       setErrorMessage("");
       setWarningMessage("");
       setErrorAction({ href: "/url_input", label: "Start a new audit" });
@@ -103,21 +183,35 @@ function AnalyticsContent() {
         }
 
         seturl(urlParam);
+        setAuditId(audit_id_param);
 
-        if (savedScore && savedCounts && savedurl === urlParam && savedAuditId === audit_id_param) {
+        if (savedScore && savedCounts && savedAudit && savedFixes !== null && savedurl === urlParam && savedAuditId === audit_id_param) {
           await fetchJson(`${API_URL}/audit_access?${new URLSearchParams({ audit_id: audit_id_param })}`, {
             credentials: "include"
           });
-          const counts = JSON.parse(savedCounts);
-          setscore(Number(savedScore));
-          seturl(savedurl);
-          setcritical(counts.critical);
-          setserious(counts.serious);
-          setmoderate(counts.moderate);
-          setminor(counts.minor);
-          setaudit(JSON.parse(savedAudit));
-          setfixesdata(JSON.parse(savedFixes));
-          return;
+          let parsedAudit = null;
+          let parsedFixes = null;
+          try {
+            parsedAudit = JSON.parse(savedAudit);
+            parsedFixes = JSON.parse(savedFixes);
+          } catch {
+            parsedAudit = null;
+            parsedFixes = null;
+          }
+          if (Array.isArray(parsedAudit) && Array.isArray(parsedFixes)) {
+            const counts = JSON.parse(savedCounts);
+            setscore(Number(savedScore));
+            seturl(savedurl);
+            setcritical(counts.critical);
+            setserious(counts.serious);
+            setmoderate(counts.moderate);
+            setminor(counts.minor);
+            setaudit(parsedAudit);
+            setfixesdata(parsedFixes);
+            setReportStatus("ready");
+            setAiStatus("ready");
+            return;
+          }
         }
 
         await fetchJson(`${API_URL}/analytics_back`, {
@@ -143,30 +237,12 @@ function AnalyticsContent() {
         }
 
         const groupedAudit = data2.audit;
-        let recommendations = { fixes: [], warnings: [] };
-        try {
-          recommendations = await fetchJson(`${API_URL}/analytics/recommendations`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ audit_id: audit_id_param }),
-            credentials: "include"
-          });
-        } catch (error) {
-          console.warn("AI recommendations are unavailable:", error);
-          recommendations.warnings = [
-            "Accessibility results are available, but AI recommendations could not be loaded."
-          ];
-        }
-        setfixesdata(recommendations.fixes || []);
-        setWarningMessage([
-          ...(data2.warnings || []),
-          ...(recommendations.warnings || [])
-        ].join(" "));
         setcritical(0);
         setserious(0);
         setmoderate(0);
         setminor(0);
         setaudit(groupedAudit);
+        setReportStatus("ready");
         groupedAudit.forEach((pageData) => {
           let pagePenalty = 0;
           pageData.violations.forEach((violation) => {
@@ -195,6 +271,38 @@ function AnalyticsContent() {
         setserious(prev2);
         setmoderate(prev3);
         setminor(prev4);
+
+        setAiStatus("loading");
+        let recommendations = { fixes: null, warnings: [] };
+        let aiSucceeded = false;
+        try {
+          recommendations = await fetchJson(`${API_URL}/analytics/recommendations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ audit_id: audit_id_param }),
+            credentials: "include"
+          });
+          if (!Array.isArray(recommendations?.fixes)) {
+            throw new Error("AI recommendations returned an invalid response.");
+          }
+          setfixesdata(recommendations.fixes);
+          setAiStatus("ready");
+          aiSucceeded = true;
+        } catch (error) {
+          console.warn("AI recommendations are unavailable:", error);
+          setfixesdata(null);
+          setAiStatus("error");
+          recommendations = {
+            fixes: null,
+            warnings: [
+              "Accessibility results are available, but AI recommendations could not be loaded."
+            ]
+          };
+        }
+        setWarningMessage([
+          ...(data2.warnings || []),
+          ...(recommendations.warnings || [])
+        ].join(" "));
         sessionStorage.setItem("auditurl", urlParam);
         sessionStorage.setItem("auditId", audit_id_param);
         sessionStorage.setItem("auditScore", overallScore);
@@ -202,9 +310,15 @@ function AnalyticsContent() {
           critical: prev1, serious: prev2, moderate: prev3, minor: prev4
         }));
         sessionStorage.setItem("auditTable", JSON.stringify(groupedAudit));
-        sessionStorage.setItem("auditFixes", JSON.stringify(recommendations.fixes || []));
+        if (aiSucceeded) {
+          sessionStorage.setItem("auditFixes", JSON.stringify(recommendations.fixes));
+        } else {
+          sessionStorage.removeItem("auditFixes");
+        }
       } catch (error) {
         console.error("Accessibility analytics flow failed:", error);
+        setReportStatus("error");
+        setAiStatus("idle");
         setErrorMessage(error.message);
         if (error.status === 401) {
           setErrorAction({ href: "/login", label: "Sign in again" });
@@ -214,7 +328,14 @@ function AnalyticsContent() {
       }
     }
     fullAuditFlow();
-  }, [scanstarted, searchParams]);
+  }, [searchParams]);
+
+  const canPrintReport = !loading
+    && !errorMessage
+    && reportStatus === "ready"
+    && aiStatus === "ready"
+    && Array.isArray(audit)
+    && Array.isArray(fixesdata);
 
   const textcolor = useMemo(() => {
     if (score >= 90) return 'text-green-500';
@@ -236,11 +357,13 @@ function AnalyticsContent() {
           <div className="flex items-center gap-2">
             <AdminDashboardLink variant="light" />
             <button
+              type="button"
+              disabled={loggingOut}
               onClick={handlelogout}
-              className="flex items-center gap-2 px-3 sm:px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 cursor-pointer print:hidden text-sm sm:text-base"
+              className="flex items-center gap-2 px-3 sm:px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 cursor-pointer disabled:cursor-wait disabled:opacity-60 print:hidden text-sm sm:text-base"
             >
               <LogOutIcon className="w-4 h-4 sm:w-5 sm:h-5" />
-              Logout
+              {loggingOut ? "Logging out..." : "Logout"}
             </button>
           </div>
         </div>
@@ -267,7 +390,17 @@ function AnalyticsContent() {
         )}
         {warningMessage && (
           <div role="status" className="mx-auto my-6 max-w-3xl rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-900">
-            {warningMessage}
+            <p>{warningMessage}</p>
+            {aiStatus === "error" && reportStatus === "ready" && !loading && (
+              <button
+                type="button"
+                disabled={retryingAi}
+                onClick={handleRetryAi}
+                className="mt-3 rounded bg-amber-800 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-900 disabled:cursor-wait disabled:opacity-60"
+              >
+                {retryingAi ? "Retrying AI recommendations..." : "Retry AI recommendations"}
+              </button>
+            )}
           </div>
         )}
         {/* PRINT-ONLY PROFESSIONAL REPORT HEADER */}
@@ -475,41 +608,46 @@ function AnalyticsContent() {
         </div>
       </div>
 
-      <button
-      onClick={() => window.print()}
-      className="
-        fixed
-        bottom-4
-        right-4
-        px-5
-        py-3
-        bg-blue-700
-        text-white
-        rounded-xl
-        shadow-lg
-        hover:bg-blue-800
-        transition
-        z-50
-        print:hidden
-      "
-    >
-      Print Report
-    </button>
+      {canPrintReport && (
+        <>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="
+              fixed
+              bottom-4
+              right-4
+              px-5
+              py-3
+              bg-blue-700
+              text-white
+              rounded-xl
+              shadow-lg
+              hover:bg-blue-800
+              transition
+              z-50
+              print:hidden
+            "
+          >
+            Print Report
+          </button>
 
-
-    {/* PROFESSIONAL PRINT REPORT */}
-
-    <PrintReport
-      url={url}
-      score={score}
-      critical={critical}
-      serious={serious}
-      moderate={moderate}
-      minor={minor}
-      audit={audit}
-      fixesdata={fixesdata}
-      generatedAt={generatedAt}
-    />
+          {/* PROFESSIONAL PRINT REPORT */}
+          <PrintReport
+            url={url}
+            auditId={auditId}
+            isAuthenticated={isAuthenticated}
+            score={score}
+            critical={critical}
+            serious={serious}
+            moderate={moderate}
+            minor={minor}
+            audit={audit}
+            fixesdata={fixesdata}
+            generatedAt={generatedAt}
+          />
+        </>
+      )}
 
     </div>
     
