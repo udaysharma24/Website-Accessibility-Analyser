@@ -291,3 +291,43 @@ test("early abuse limiter stops repeated rejected floods", async (t) => {
     assert.equal((await post()).status, 403);
     assert.equal((await post()).status, 429);
 });
+
+test("refundScanQuota restores scan allowance on infrastructure failure without refunding abuse limiter", async (t) => {
+    const limiters = createRateLimiters({
+        RATE_LIMIT_SCAN_WINDOW_MS: "60000",
+        RATE_LIMIT_SCAN_ABUSE_IP_MAX: "10",
+        RATE_LIMIT_SCAN_ABUSE_ACTOR_MAX: "3",
+        RATE_LIMIT_SCAN_IP_MAX: "5",
+        RATE_LIMIT_SCAN_ACTOR_MAX: "1"
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+        req.sessionID = "infra-sess";
+        req.user = { id: "42" };
+        next();
+    });
+    app.post("/analytics_back", ...limiters.scanAbuse, async (req, res) => {
+        const allowed = await runLimiters(limiters.scan, req, res);
+        if (!allowed) return;
+        if (req.body?.simulateInitFailure) {
+            await limiters.refundScanQuota(req);
+            return res.status(503).json({ code: "BROWSER_INIT_FAILED" });
+        }
+        return res.status(200).json({ ok: true });
+    });
+    const baseUrl = await startTestServer(t, app);
+    const post = (simulateInitFailure) => fetch(`${baseUrl}/analytics_back`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ simulateInitFailure })
+    });
+
+    // Infrastructure failures refund scan quota so the customer still gets 1 real scan.
+    assert.equal((await post(true)).status, 503);
+    assert.equal((await post(false)).status, 200);
+    // Second real scan is blocked by the 1-per-window scan quota.
+    assert.equal((await post(false)).status, 429);
+    // Abuse limiter still caps total calls (4th request rejected by scanAbuse at 3 max).
+    assert.equal((await post(true)).status, 429);
+});

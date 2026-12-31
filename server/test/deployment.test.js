@@ -110,11 +110,11 @@ const productionEmailJsEnv = {
 test("scanner availability requires explicit enablement and a ready internal proxy", () => {
     assert.deepEqual(
         getDeploymentFeatures({ NODE_ENV: "development" }),
-        { emailAuthEnabled: true, newScansEnabled: false }
+        { emailAuthEnabled: true, newScansEnabled: false, scannerStatus: "disabled" }
     );
     assert.deepEqual(
         getDeploymentFeatures({ NODE_ENV: "production" }, { scannerReady: true }),
-        { emailAuthEnabled: false, newScansEnabled: false }
+        { emailAuthEnabled: false, newScansEnabled: false, scannerStatus: "disabled" }
     );
     assert.deepEqual(
         getDeploymentFeatures({
@@ -122,7 +122,7 @@ test("scanner availability requires explicit enablement and a ready internal pro
             EMAIL_AUTH_ENABLED: "true",
             SCANNER_ENABLED: "true"
         }, { scannerReady: false }),
-        { emailAuthEnabled: false, newScansEnabled: false }
+        { emailAuthEnabled: false, newScansEnabled: false, scannerStatus: "unavailable" }
     );
     assert.deepEqual(
         getDeploymentFeatures({
@@ -131,7 +131,7 @@ test("scanner availability requires explicit enablement and a ready internal pro
             ...productionEmailJsEnv,
             SCANNER_ENABLED: "true"
         }, { scannerReady: false }),
-        { emailAuthEnabled: true, newScansEnabled: false }
+        { emailAuthEnabled: true, newScansEnabled: false, scannerStatus: "unavailable" }
     );
     assert.deepEqual(
         getDeploymentFeatures({
@@ -140,7 +140,16 @@ test("scanner availability requires explicit enablement and a ready internal pro
             ...productionEmailJsEnv,
             SCANNER_ENABLED: "true"
         }, { scannerReady: true }),
-        { emailAuthEnabled: true, newScansEnabled: true }
+        { emailAuthEnabled: true, newScansEnabled: true, scannerStatus: "ready" }
+    );
+    assert.deepEqual(
+        getDeploymentFeatures({
+            NODE_ENV: "production",
+            EMAIL_AUTH_ENABLED: "true",
+            ...productionEmailJsEnv,
+            SCANNER_ENABLED: "true"
+        }, { scannerReady: true, scannerStatus: "unavailable" }),
+        { emailAuthEnabled: true, newScansEnabled: false, scannerStatus: "unavailable" }
     );
     assert.equal(
         getDeploymentFeatures({

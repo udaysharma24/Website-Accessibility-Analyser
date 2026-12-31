@@ -5,11 +5,12 @@ import { Doughnut } from "react-chartjs-2";
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from "chart.js";
 import { Poppins } from "next/font/google";
 import Image from "next/image";
-import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon } from "lucide-react";
+import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon, RefreshCw, ShieldAlert, ArrowLeft } from "lucide-react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from 'next/navigation';
 import PrintReport from "@/components/PrintReport";
 import AdminDashboardLink from "@/components/AdminDashboardLink";
-import { API_URL, fetchJson, formatRetryDuration, performLogout } from "@/lib/api";
+import { API_URL, clearAccountClientState, fetchJson, formatRetryDuration, performLogout } from "@/lib/api";
 
 const poppins = Poppins({
   subsets: ['latin'],
@@ -46,9 +47,13 @@ function AnalyticsContent() {
   const [reportStatus, setReportStatus] = useState("idle");
   const [aiStatus, setAiStatus] = useState("idle");
   const [retryingAi, setRetryingAi] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [score, setscore] = useState(0);
   const [fixesdata, setfixesdata] = useState(null);
   const [errorMessage, setErrorMessage] = useState("");
+  const [errorCode, setErrorCode] = useState("");
+  const [errorStatus, setErrorStatus] = useState(null);
+  const [errorCooldownSeconds, setErrorCooldownSeconds] = useState(0);
   const [errorAction, setErrorAction] = useState({ href: "/url_input", label: "Start a new audit" });
   const [warningMessage, setWarningMessage] = useState("");
   const lastAuditKey = useRef("");
@@ -146,7 +151,7 @@ function AnalyticsContent() {
   useEffect(() => {
     const urlParam = searchParams.get('url');
     const audit_id_param = searchParams.get('audit_id');
-    const auditKey = `${urlParam || ""}|${audit_id_param || ""}`;
+    const auditKey = `${urlParam || ""}|${audit_id_param || ""}|${retryNonce}`;
     if (lastAuditKey.current === auditKey) return;
     lastAuditKey.current = auditKey;
 
@@ -174,6 +179,9 @@ function AnalyticsContent() {
       setmoderate(0);
       setminor(0);
       setErrorMessage("");
+      setErrorCode("");
+      setErrorStatus(null);
+      setErrorCooldownSeconds(0);
       setWarningMessage("");
       setErrorAction({ href: "/url_input", label: "Start a new audit" });
 
@@ -316,10 +324,20 @@ function AnalyticsContent() {
           sessionStorage.removeItem("auditFixes");
         }
       } catch (error) {
-        const expected = [
+        const code = error?.code || "";
+        const isServiceUnavailable = [
+          "SCANNING_UNAVAILABLE",
+          "SCANNER_NOT_READY",
+          "SCANNER_GUARDRAILS_REJECTED",
+          "BROWSER_INIT_FAILED",
+          "PROXY_UPSTREAM_UNAVAILABLE",
+          "PROXY_UPSTREAM_TIMEOUT"
+        ].includes(code) || error?.status === 503;
+        const expected = isServiceUnavailable || [
           "DOMAIN_NOT_APPROVED",
           "DOMAIN_GRANT_INACTIVE",
           "DOMAIN_GRANT_REVOKED",
+          "CUSTOMER_SCANNING_RESTRICTED",
           "REDIRECT_NOT_APPROVED",
           "RESOURCE_HOSTS_RESTRICTED",
           "SCAN_BUSY",
@@ -327,19 +345,42 @@ function AnalyticsContent() {
           "RATE_LIMITED",
           "ACCESSIBILITY_SCAN_TIMEOUT",
           "ACCESSIBILITY_SCAN_FAILED"
-        ].includes(error?.code) || error?.status === 429;
+        ].includes(code) || error?.status === 429;
         if (!expected) {
           console.error("Accessibility analytics flow failed:", error);
         }
-        setReportStatus("error");
+        // Clear any stale previous audit state so a failed assessment never
+        // displays old scores, charts, or AI recommendations.
+        clearAccountClientState();
+        setaudit(null);
+        setfixesdata(null);
+        setscore(0);
+        setcritical(0);
+        setserious(0);
+        setmoderate(0);
+        setminor(0);
+        setWarningMessage("");
+        setReportStatus(isServiceUnavailable ? "scanner_unavailable" : "error");
         setAiStatus("idle");
+        setErrorCode(code);
+        setErrorStatus(error?.status ?? null);
         if (error?.status === 429 && error?.retryAfterSeconds) {
-          const baseMessage = error.code === "SCAN_BUSY"
+          const waitSeconds = Math.max(1, Math.ceil(Number(error.retryAfterSeconds)));
+          const baseMessage = code === "SCAN_BUSY"
             ? "Another accessibility scan is currently running."
             : (error.message || "Too many scan requests. Try again later.");
-          setErrorMessage(`${baseMessage} Please try again in ${formatRetryDuration(error.retryAfterSeconds)}.`);
+          setErrorCooldownSeconds(waitSeconds);
+          setErrorMessage(baseMessage);
+        } else if (code === "BROWSER_INIT_FAILED" || code === "SCANNING_UNAVAILABLE" || code === "SCANNER_NOT_READY") {
+          setErrorMessage(
+            "Our accessibility scanning engine is temporarily unavailable. This is an issue on IntelliAccess's side, not a problem with your website. Previously saved reports remain accessible."
+          );
+        } else if (code === "PROXY_UPSTREAM_UNAVAILABLE" || code === "PROXY_UPSTREAM_TIMEOUT") {
+          setErrorMessage(
+            "We could not reach the IntelliAccess scanning service in time. Please try again shortly."
+          );
         } else {
-          setErrorMessage(error.message);
+          setErrorMessage(error.message || "The accessibility assessment could not be completed.");
         }
         if (error.status === 401) {
           setErrorAction({ href: "/login", label: "Sign in again" });
@@ -349,9 +390,47 @@ function AnalyticsContent() {
       }
     }
     fullAuditFlow();
-  }, [searchParams]);
+  }, [searchParams, retryNonce]);
+
+  const hasErrorCooldown = errorCooldownSeconds > 0;
+  useEffect(() => {
+    if (!hasErrorCooldown) return undefined;
+    const timer = window.setInterval(() => {
+      setErrorCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasErrorCooldown]);
+
+  const isFailedState = reportStatus === "error" || reportStatus === "scanner_unavailable";
+  const isRetryableError = isFailedState
+    && errorStatus !== 401
+    && ![
+      "DOMAIN_NOT_APPROVED",
+      "DOMAIN_GRANT_INACTIVE",
+      "DOMAIN_GRANT_REVOKED",
+      "CUSTOMER_SCANNING_RESTRICTED",
+      "REDIRECT_NOT_APPROVED",
+      "RESOURCE_HOSTS_RESTRICTED",
+      "AUDIT_NOT_FOUND",
+      "AUDIT_URL_MISMATCH",
+      "SCANNING_UNAVAILABLE",
+      "SCANNER_NOT_READY",
+      "SCANNER_GUARDRAILS_REJECTED",
+      "BROWSER_INIT_FAILED"
+    ].includes(errorCode);
+
+  const errorBadgeLabel = reportStatus === "scanner_unavailable"
+    ? "Service temporarily unavailable"
+    : errorStatus === 429 || errorCode === "DUPLICATE_AUDIT_IN_PROGRESS"
+      ? "Queue / rate limit"
+      : ["DOMAIN_NOT_APPROVED", "DOMAIN_GRANT_INACTIVE", "DOMAIN_GRANT_REVOKED", "CUSTOMER_SCANNING_RESTRICTED", "REDIRECT_NOT_APPROVED", "RESOURCE_HOSTS_RESTRICTED"].includes(errorCode)
+        ? "Authorization required"
+        : errorStatus === 401
+          ? "Authentication required"
+          : "Assessment failed";
 
   const canPrintReport = !loading
+    && !isFailedState
     && !errorMessage
     && reportStatus === "ready"
     && aiStatus === "ready"
@@ -390,25 +469,88 @@ function AnalyticsContent() {
         </div>
 
         {loading && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-white bg-opacity-80 z-50 px-4">
-            <div className="animate-spin rounded-full h-12 w-12 sm:h-16 sm:w-16 border-t-4 border-blue-500 border-solid"></div>
-            <p className="mt-3 text-gray-700 font-medium text-center text-base sm:text-lg">
-              ⏳ A scan can take up to 90 seconds, depending on the target website...
+          <div role="status" aria-live="polite" className="mx-auto my-12 flex max-w-2xl flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white px-6 py-16 text-center shadow-sm">
+            <div className="h-12 w-12 animate-spin rounded-full border-4 border-slate-200 border-t-blue-600 sm:h-14 sm:w-14" />
+            <h1 className="mt-5 text-xl font-semibold text-slate-900">
+              Running accessibility assessment
+            </h1>
+            <p className="mt-2 max-w-md text-sm text-slate-600 sm:text-base">
+              Analyzing the approved website with Chromium and Axe-core. A scan can take up to 90 seconds.
             </p>
           </div>
         )}
-        {errorMessage && (
-          <div role="alert" className="mx-auto my-6 max-w-3xl rounded-lg border border-red-300 bg-red-50 p-4 text-red-800">
-            <p className="font-semibold">The audit could not be completed.</p>
-            <p className="mt-1">{errorMessage}</p>
-            <a
-              href={errorAction.href}
-              className="mt-3 inline-block rounded bg-red-700 px-4 py-2 text-white hover:bg-red-800"
+        {!loading && isFailedState && (
+          <main className="mx-auto my-8 max-w-3xl px-4 sm:my-12 sm:px-6">
+            <section
+              role="alert"
+              aria-labelledby="assessment-unavailable-heading"
+              className="rounded-2xl border border-slate-200 bg-white p-6 shadow-md sm:p-8"
             >
-              {errorAction.label}
-            </a>
-          </div>
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+                <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl ${
+                  reportStatus === "scanner_unavailable"
+                    ? "bg-amber-100 text-amber-800"
+                    : "bg-red-100 text-red-700"
+                }`}>
+                  <ShieldAlert className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <span className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-semibold ${
+                    reportStatus === "scanner_unavailable"
+                      ? "bg-amber-100 text-amber-900"
+                      : "bg-red-100 text-red-800"
+                  }`}>
+                    {errorBadgeLabel}
+                  </span>
+                  <h1
+                    id="assessment-unavailable-heading"
+                    className="mt-3 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl"
+                  >
+                    Accessibility assessment unavailable
+                  </h1>
+                  <p className="mt-2 text-sm leading-relaxed text-slate-700 sm:text-base">
+                    {errorMessage}
+                    {errorCooldownSeconds > 0
+                      ? ` Please try again in ${formatRetryDuration(errorCooldownSeconds)}.`
+                      : ""}
+                  </p>
+                  {url && (
+                    <p className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 break-all sm:text-sm">
+                      Requested URL: <span className="font-medium text-slate-900">{url}</span>
+                    </p>
+                  )}
+                  <p className="mt-3 text-xs text-slate-500">
+                    No accessibility score, violation counts, or report have been recorded for this incomplete attempt.
+                  </p>
+                  <div className="mt-6 flex flex-wrap items-center gap-3">
+                    {isRetryableError && (
+                      <button
+                        type="button"
+                        disabled={errorCooldownSeconds > 0}
+                        onClick={() => setRetryNonce((count) => count + 1)}
+                        className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                        {errorCooldownSeconds > 0
+                          ? `Retry in ${formatRetryDuration(errorCooldownSeconds)}`
+                          : "Retry assessment"}
+                      </button>
+                    )}
+                    <Link
+                      href={errorAction.href}
+                      className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 shadow-sm transition-colors hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                    >
+                      <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+                      {errorAction.label}
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </main>
         )}
+        {!loading && !isFailedState && reportStatus === "ready" && Array.isArray(audit) && (
+        <>
         {warningMessage && (
           <div role="status" className="mx-auto my-6 max-w-3xl rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-900">
             <p>{warningMessage}</p>
@@ -627,6 +769,8 @@ function AnalyticsContent() {
             </div>
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {canPrintReport && (

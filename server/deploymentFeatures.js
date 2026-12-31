@@ -7,7 +7,7 @@ const FEATURE_FAILURES = Object.freeze({
     },
     newScansEnabled: {
         code: "SCANNING_UNAVAILABLE",
-        message: "New accessibility scans are disabled or scanner security checks are not ready. Only administrator-approved website domains can be scanned."
+        message: "Accessibility scanning is temporarily unavailable due to a service issue on IntelliAccess's side. Previously saved, authorized reports remain available."
     }
 });
 
@@ -25,12 +25,25 @@ export function isEmailAuthEnabled(env = process.env) {
     return true;
 }
 
-export function getDeploymentFeatures(env = process.env, { scannerReady = false } = {}) {
+export function getDeploymentFeatures(
+    env = process.env,
+    { scannerReady = false, scannerStatus = null } = {}
+) {
+    const scannerRequested = typeof env.SCANNER_ENABLED === "string"
+        && env.SCANNER_ENABLED.trim().toLowerCase() === "true";
+    const resolvedScannerStatus = scannerStatus || (
+        !scannerRequested
+            ? "disabled"
+            : scannerReady === true
+                ? "ready"
+                : "unavailable"
+    );
     return Object.freeze({
         emailAuthEnabled: isEmailAuthEnabled(env),
-        newScansEnabled: typeof env.SCANNER_ENABLED === "string"
-            && env.SCANNER_ENABLED.trim().toLowerCase() === "true"
+        newScansEnabled: scannerRequested
             && scannerReady === true
+            && resolvedScannerStatus === "ready",
+        scannerStatus: resolvedScannerStatus
     });
 }
 
