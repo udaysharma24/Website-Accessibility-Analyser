@@ -329,6 +329,7 @@ function AnalyticsContent() {
           "SCANNING_UNAVAILABLE",
           "SCANNER_NOT_READY",
           "SCANNER_GUARDRAILS_REJECTED",
+          "SCANNER_PINNED_FETCH_UNAVAILABLE",
           "BROWSER_INIT_FAILED",
           "PROXY_UPSTREAM_UNAVAILABLE",
           "PROXY_UPSTREAM_TIMEOUT"
@@ -340,6 +341,7 @@ function AnalyticsContent() {
           "CUSTOMER_SCANNING_RESTRICTED",
           "REDIRECT_NOT_APPROVED",
           "RESOURCE_HOSTS_RESTRICTED",
+          "SCAN_RESOURCE_LIMIT_EXCEEDED",
           "SCAN_BUSY",
           "DUPLICATE_AUDIT_IN_PROGRESS",
           "RATE_LIMITED",
@@ -416,6 +418,8 @@ function AnalyticsContent() {
       "SCANNING_UNAVAILABLE",
       "SCANNER_NOT_READY",
       "SCANNER_GUARDRAILS_REJECTED",
+      "SCANNER_PINNED_FETCH_UNAVAILABLE",
+      "SCAN_RESOURCE_LIMIT_EXCEEDED",
       "BROWSER_INIT_FAILED"
     ].includes(errorCode);
 

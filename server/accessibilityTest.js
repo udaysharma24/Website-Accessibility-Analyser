@@ -1,6 +1,10 @@
 import puppeteer from "puppeteer";
 import pkg from "axe-core";
 import {
+    attachPinnedFetchToPage,
+    ScanResourceLimitError
+} from "./cdpPinnedFetch.js";
+import {
     CloudflareBrowserError,
     createCloudflareBrowserSession,
     deleteCloudflareBrowserSession
@@ -176,6 +180,9 @@ export default async function accessibilityTest(website, {
     proxyUrl,
     provider = "local",
     cloudflareConfig = null,
+    pinnedFetchEnabled = true,
+    pinnedFetchLimits = undefined,
+    pinnedFetchResolver = undefined,
     connect = puppeteer.connect.bind(puppeteer),
     createSession = createCloudflareBrowserSession,
     deleteSession = deleteCloudflareBrowserSession
@@ -230,6 +237,7 @@ export default async function accessibilityTest(website, {
 
     let browser;
     let remoteSession = null;
+    let pinnedFetchController = null;
     let scanError;
     const blockedMainFrameRedirects = new Set();
     const blockedResourceHosts = new Set();
@@ -288,42 +296,65 @@ export default async function accessibilityTest(website, {
         page.setDefaultTimeout(15000);
         page.setDefaultNavigationTimeout(30000);
         await page.setBypassServiceWorker(true);
-        await page.setRequestInterception(true);
-        page.on("request", createBrowserRequestHandler({
-            targetHosts,
-            resourceHosts,
-            onBlocked({ url: blockedUrl, isMainFrameNavigation, code }) {
-                if (code !== "DOMAIN_NOT_APPROVED") {
-                    return;
-                }
-                try {
-                    const host = new URL(blockedUrl).hostname.toLowerCase().replace(/\.+$/, "");
-                    if (!isSafeRedirectHostname(host)) {
-                        return;
-                    }
-                    if (isMainFrameNavigation) {
-                        blockedMainFrameRedirects.add(host);
-                    } else if (blockedResourceHosts.size < 20) {
-                        blockedResourceHosts.add(host);
-                    }
-                } catch {
-                    // Ignore malformed blocked URLs.
-                }
-            }
-        }));
         page.on("popup", (popup) => {
             popup.close().catch((error) => {
                 console.warn("Could not close a scanner popup:", error.message);
             });
         });
-        await page.evaluateOnNewDocument(() => {
-            window.open = () => null;
-        });
-        const cdpSession = await page.createCDPSession();
-        await cdpSession.send("Network.enable");
-        await cdpSession.send("Network.setBlockedURLs", {
-            urls: ["ws://*", "wss://*"]
-        });
+
+        const usePinnedFetch = provider === "cloudflare" && pinnedFetchEnabled === true;
+        if (usePinnedFetch) {
+            try {
+                pinnedFetchController = await attachPinnedFetchToPage(page, {
+                    targetHosts,
+                    resourceHosts,
+                    ...(pinnedFetchLimits ? { limits: pinnedFetchLimits } : {}),
+                    ...(pinnedFetchResolver ? { resolver: pinnedFetchResolver } : {})
+                });
+            } catch (attachError) {
+                console.error(
+                    "[IntelliAccess] Failed to initialize Render-pinned CDP fetch interception; aborting scan closed."
+                );
+                throw new CloudflareBrowserError(
+                    "SCANNER_PINNED_FETCH_UNAVAILABLE",
+                    "Secure network interception could not be established for this scan. Scanning was aborted safely.",
+                    503,
+                    { cause: attachError }
+                );
+            }
+        } else {
+            await page.setRequestInterception(true);
+            page.on("request", createBrowserRequestHandler({
+                targetHosts,
+                resourceHosts,
+                onBlocked({ url: blockedUrl, isMainFrameNavigation, code }) {
+                    if (code !== "DOMAIN_NOT_APPROVED") {
+                        return;
+                    }
+                    try {
+                        const host = new URL(blockedUrl).hostname.toLowerCase().replace(/\.+$/, "");
+                        if (!isSafeRedirectHostname(host)) {
+                            return;
+                        }
+                        if (isMainFrameNavigation) {
+                            blockedMainFrameRedirects.add(host);
+                        } else if (blockedResourceHosts.size < 20) {
+                            blockedResourceHosts.add(host);
+                        }
+                    } catch {
+                        // Ignore malformed blocked URLs.
+                    }
+                }
+            }));
+            await page.evaluateOnNewDocument(() => {
+                window.open = () => null;
+            });
+            const cdpSession = await page.createCDPSession();
+            await cdpSession.send("Network.enable");
+            await cdpSession.send("Network.setBlockedURLs", {
+                urls: ["ws://*", "wss://*"]
+            });
+        }
 
         await page.goto(initialUrl, {
             waitUntil: "networkidle2",
@@ -399,7 +430,38 @@ export default async function accessibilityTest(website, {
         }
 
         remainingTime();
-        if (blockedResourceHosts.size > 0) {
+        if (pinnedFetchController) {
+            const pfStats = pinnedFetchController.getStats();
+            if (pfStats.childTargetAttachFailures > 0) {
+                throw new CloudflareBrowserError(
+                    "SCANNER_PINNED_FETCH_UNAVAILABLE",
+                    pfStats.failedChildTargetReason || "A child browser target could not be isolated and was terminated safely.",
+                    503
+                );
+            }
+            if (pfStats.limitExceeded) {
+                throw new ScanResourceLimitError(
+                    pfStats.limitReason || "The website exceeded the scanner resource size limit.",
+                    {
+                        totalDecodedBytes: pfStats.totalDecodedBytes,
+                        oversizedResourceHosts: pfStats.oversizedResourceHosts
+                    }
+                );
+            }
+            console.info(
+                `[IntelliAccess] Pinned CDP fetch summary for ${initialDestination.url.hostname}: fulfilled=${pfStats.requestsFulfilled}, blocked=${pfStats.requestsBlocked}, blockedCritical=${pfStats.blockedCriticalResources}, decodedBytes=${pfStats.totalDecodedBytes}, peakResponseBytes=${pfStats.peakSingleResponseBytes}, childTargets=${pfStats.childTargetsAttached}, childFailures=${pfStats.childTargetAttachFailures}`
+            );
+            if (pfStats.blockedResourceHosts.length > 0) {
+                console.warn(
+                    `Scanner blocked unauthorized subresource hosts for ${initialDestination.url.hostname}: ${pfStats.blockedResourceHosts.join(", ")}`
+                );
+            }
+            if (pfStats.oversizedResourceHosts.length > 0) {
+                console.warn(
+                    `Scanner skipped oversized subresource hosts for ${initialDestination.url.hostname}: ${pfStats.oversizedResourceHosts.join(", ")}`
+                );
+            }
+        } else if (blockedResourceHosts.size > 0) {
             console.warn(
                 `Scanner blocked unauthorized subresource hosts for ${initialDestination.url.hostname}: ${[...blockedResourceHosts].join(", ")}`
             );
@@ -407,6 +469,30 @@ export default async function accessibilityTest(website, {
         console.log(`Multi-page scan completed in ${(Date.now() - start) / 1000}s`);
         return allResults;
     } catch (error) {
+        if (pinnedFetchController) {
+            const pfStats = pinnedFetchController.getStats();
+            if (pfStats.childTargetAttachFailures > 0 && !(error instanceof CloudflareBrowserError)) {
+                error = new CloudflareBrowserError(
+                    "SCANNER_PINNED_FETCH_UNAVAILABLE",
+                    pfStats.failedChildTargetReason || "A child browser target could not be isolated and was terminated safely.",
+                    503
+                );
+            } else if (pfStats.limitExceeded && !(error instanceof ScanResourceLimitError)) {
+                error = new ScanResourceLimitError(
+                    pfStats.limitReason || "The website exceeded the scanner resource size limit.",
+                    {
+                        totalDecodedBytes: pfStats.totalDecodedBytes,
+                        oversizedResourceHosts: pfStats.oversizedResourceHosts
+                    }
+                );
+            }
+            for (const host of pfStats.blockedMainFrameRedirects) {
+                blockedMainFrameRedirects.add(host);
+            }
+            for (const host of pfStats.blockedResourceHosts) {
+                blockedResourceHosts.add(host);
+            }
+        }
         if (!(error instanceof UrlSecurityError)) {
             const errorMessage = String(error?.message || "");
             if (blockedMainFrameRedirects.size > 0
@@ -435,6 +521,9 @@ export default async function accessibilityTest(website, {
         console.error("Accessibility scan failed:", error);
         throw error;
     } finally {
+        if (pinnedFetchController) {
+            await pinnedFetchController.detach().catch(() => {});
+        }
         if (browser) {
             if (provider === "cloudflare") {
                 await closeRemoteBrowser(browser);

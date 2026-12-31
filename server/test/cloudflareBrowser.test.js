@@ -307,6 +307,7 @@ test("accessibilityTest with provider=cloudflare enforces guardrails, request in
         },
         provider: "cloudflare",
         cloudflareConfig: config,
+        pinnedFetchEnabled: false,
         createSession: async ({ allowedHosts }) => {
             events.push(`create:${[...allowedHosts].sort().join(",")}`);
             return { sessionId: validSessionId, webSocketDebuggerUrl: validWsUrl };
@@ -340,6 +341,7 @@ test("accessibilityTest with provider=cloudflare enforces guardrails, request in
             approvedHosts: new Set(["example.com"]),
             provider: "cloudflare",
             cloudflareConfig: config,
+            pinnedFetchEnabled: false,
             createSession: async () => ({ sessionId: validSessionId, webSocketDebuggerUrl: validWsUrl }),
             connect: async () => ({
                 newPage: async () => ({
