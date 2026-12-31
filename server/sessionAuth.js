@@ -14,12 +14,37 @@ const AUTH_AND_AUDIT_SESSION_KEYS = [
     "csrfReady"
 ];
 
-export function getSessionCookieClearOptions(isProduction) {
+const VALID_SAMESITE_VALUES = new Set(["lax", "strict", "none"]);
+
+export function resolveCookieSameSite(env = process.env) {
+    const raw = typeof env?.SESSION_COOKIE_SAMESITE === "string"
+        ? env.SESSION_COOKIE_SAMESITE.trim().toLowerCase()
+        : "";
+    if (!raw) {
+        return "lax";
+    }
+    if (!VALID_SAMESITE_VALUES.has(raw)) {
+        throw new Error("SESSION_COOKIE_SAMESITE must be 'lax', 'strict', or 'none'.");
+    }
+    return raw;
+}
+
+export function getSessionCookieOptions(isProduction, env = process.env) {
+    return {
+        maxAge: 1000 * 60 * 60 * 24, // 1 day
+        path: "/",
+        httpOnly: true,              // prevent JS access
+        secure: isProduction,
+        sameSite: resolveCookieSameSite(env)
+    };
+}
+
+export function getSessionCookieClearOptions(isProduction, env = process.env) {
     return {
         path: "/",
         httpOnly: true,
         secure: isProduction,
-        sameSite: isProduction ? "none" : "lax"
+        sameSite: resolveCookieSameSite(env)
     };
 }
 

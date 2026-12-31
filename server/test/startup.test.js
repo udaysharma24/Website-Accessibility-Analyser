@@ -17,7 +17,16 @@ test("server route registrations match rate limiter middleware shapes", async ()
         );
     }
 
-    const directUsages = [...source.matchAll(/(?<!\.\.\.|\/)rateLimits\.([a-zA-Z0-9_]+)/g)]
+    const runLimiterUsages = [...source.matchAll(/runLimiters\(\s*rateLimits\.([a-zA-Z0-9_]+)/g)]
+        .map((match) => match[1]);
+    for (const name of runLimiterUsages) {
+        assert.ok(
+            Array.isArray(rateLimits[name]) || typeof rateLimits[name] === "function",
+            `rateLimits.${name} is passed to runLimiters in server.js but is neither an array nor a middleware function`
+        );
+    }
+
+    const directUsages = [...source.matchAll(/(?<!\.\.\.|\/|runLimiters\()rateLimits\.([a-zA-Z0-9_]+)/g)]
         .map((match) => match[1]);
     for (const name of directUsages) {
         assert.equal(

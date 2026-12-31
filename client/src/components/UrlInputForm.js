@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { CheckCircle2, LogOutIcon, ShieldCheck } from 'lucide-react';
 import { Poppins } from 'next/font/google';
-import { API_URL, fetchJson, getCsrfToken, performLogout } from '@/lib/api';
+import { API_URL, fetchJson, formatRetryDuration, getCsrfToken, performLogout } from '@/lib/api';
 import AdminDashboardLink from '@/components/AdminDashboardLink';
 import DomainApprovalRequests from '@/components/DomainApprovalRequests';
 
@@ -16,6 +16,10 @@ const poppins = Poppins({
 
 const EXPECTED_URL_INPUT_ERROR_CODES = new Set([
   'DOMAIN_NOT_APPROVED',
+  'DOMAIN_GRANT_INACTIVE',
+  'DOMAIN_GRANT_REVOKED',
+  'REDIRECT_NOT_APPROVED',
+  'RESOURCE_HOSTS_RESTRICTED',
   'URL_REQUIRED',
   'INVALID_URL',
   'UNSUPPORTED_URL_SCHEME',
@@ -27,10 +31,13 @@ const EXPECTED_URL_INPUT_ERROR_CODES = new Set([
   'SCANNING_UNAVAILABLE',
   'SCANNER_NOT_READY',
   'SCAN_BUSY',
+  'DUPLICATE_AUDIT_IN_PROGRESS',
   'RATE_LIMITED',
   'TARGET_TIMEOUT',
   'TARGET_UNREACHABLE',
   'DNS_RESOLUTION_FAILED',
+  'ACCESSIBILITY_SCAN_TIMEOUT',
+  'ACCESSIBILITY_SCAN_FAILED',
 ]);
 
 function isExpectedUrlInputError(error) {
@@ -52,6 +59,8 @@ export default function UrlInputForm() {
   const [scanError, setScanError] = useState('');
   const [scanErrorSeverity, setScanErrorSeverity] = useState('warning');
   const [unauthorizedHostname, setUnauthorizedHostname] = useState('');
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const [rateLimitBaseMessage, setRateLimitBaseMessage] = useState('');
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
   const urlInputRef = useRef(null);
@@ -69,12 +78,32 @@ export default function UrlInputForm() {
           : '';
   const linkMessage = linkMessageOverride ?? queryLinkMessage;
 
+  const hasCooldown = cooldownSeconds > 0;
+  useEffect(() => {
+    if (!hasCooldown) return undefined;
+    const timer = window.setInterval(() => {
+      setCooldownSeconds((prev) => {
+        if (prev <= 1) {
+          setRateLimitBaseMessage('');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasCooldown]);
+
+  const displayedScanError = cooldownSeconds > 0 && rateLimitBaseMessage
+    ? `${rateLimitBaseMessage} Please try again in ${formatRetryDuration(cooldownSeconds)}.`
+    : scanError;
+
   async function handleclick(e) {
     e.preventDefault();
-    if (!newScansEnabled || submitting || sessionStatus === 'invalid' || sessionStatus === 'unavailable') return;
+    if (!newScansEnabled || submitting || cooldownSeconds > 0 || sessionStatus === 'invalid' || sessionStatus === 'unavailable') return;
 
     setSubmitting(true);
     setScanError('');
+    setRateLimitBaseMessage('');
     setUnauthorizedHostname('');
     try {
       const data = await fetchJson(`${API_URL}/url_input`, {
@@ -90,19 +119,61 @@ export default function UrlInputForm() {
         console.error('Could not create an audit:', error);
       }
       setScanErrorSeverity(expected ? 'warning' : 'error');
-      if (error?.code === 'DOMAIN_NOT_APPROVED') {
+      const submittedHostname = (() => {
+        try {
+          return new URL(url1.trim()).hostname.toLowerCase().replace(/\.+$/, '');
+        } catch {
+          return '';
+        }
+      })();
+      if (error?.code === 'REDIRECT_NOT_APPROVED') {
+        const redirectHost = error.redirectHostname || '';
+        const originHost = error.originalHostname || submittedHostname;
+        setScanError(
+          redirectHost
+            ? (sessionStatus === 'guest'
+              ? `${originHost || 'This website'} redirected to ${redirectHost}, which is not an approved demo website. Sign in to request domain approval for ${redirectHost}.`
+              : `${originHost || 'This website'} redirected to ${redirectHost}, which is not yet approved for your account. Request domain approval for ${redirectHost} below.`)
+            : (error.message || 'This website redirected to another hostname that is not approved for scanning.')
+        );
+        setUnauthorizedHostname(redirectHost);
+      } else if (error?.code === 'DOMAIN_GRANT_INACTIVE') {
+        setScanError(
+          error.message || 'This domain request is marked approved, but its active scanning permission is missing or inactive. Please contact Team IntelliAccess.'
+        );
+        setUnauthorizedHostname('');
+      } else if (error?.code === 'DOMAIN_GRANT_REVOKED') {
+        setScanError(
+          error.message || 'Scanning permission for this domain has been revoked. Submit a new domain approval request below if you need access again.'
+        );
+        setUnauthorizedHostname(submittedHostname);
+      } else if (error?.code === 'DOMAIN_NOT_APPROVED') {
         setScanError(
           sessionStatus === 'guest'
             ? 'Only approved demo websites can be scanned in guest mode. Select an approved demo website below or sign in to request access.'
-            : 'This website requires domain approval from Team IntelliAccess before it can be scanned. You can request approval below.'
+            : (error.message && /supporting resource/i.test(error.message)
+              ? error.message
+              : 'This website requires domain approval from Team IntelliAccess before it can be scanned. You can request approval below.')
         );
-        try {
-          setUnauthorizedHostname(new URL(url1.trim()).hostname.toLowerCase().replace(/\.+$/, ''));
-        } catch {
-          setUnauthorizedHostname('');
-        }
+        setUnauthorizedHostname(submittedHostname);
+      } else if (error?.code === 'RESOURCE_HOSTS_RESTRICTED') {
+        setScanError(
+          error.message || 'External supporting resources required to load this page were blocked because they are not approved for your account.'
+        );
+        const firstBlocked = error.blockedResourceHosts?.[0] || '';
+        setUnauthorizedHostname(firstBlocked);
+      } else if (error?.code === 'DUPLICATE_AUDIT_IN_PROGRESS') {
+        setScanError(
+          error.message || 'Another audit submission from your account is already in progress. Please wait for it to finish.'
+        );
       } else if (error?.status === 429 && error?.retryAfterSeconds) {
-        setScanError(`${error.message} Please try again in about ${error.retryAfterSeconds} seconds.`);
+        const waitSeconds = Math.max(1, Math.ceil(Number(error.retryAfterSeconds)));
+        const baseMsg = error.code === 'SCAN_BUSY'
+          ? 'The scanner is currently busy running another audit.'
+          : (error.message || 'Too many audit submissions. Try again later.');
+        setRateLimitBaseMessage(baseMsg);
+        setCooldownSeconds(waitSeconds);
+        setScanError(`${baseMsg} Please try again in ${formatRetryDuration(waitSeconds)}.`);
       } else {
         setScanError(error?.message || 'The audit request could not be completed.');
       }
@@ -320,12 +391,12 @@ export default function UrlInputForm() {
         value={url1}
         placeholder="https://example.com"
         disabled={!newScansEnabled}
-        aria-invalid={Boolean(scanError)}
-        aria-describedby={scanError ? 'url-input-error' : undefined}
+        aria-invalid={Boolean(displayedScanError)}
+        aria-describedby={displayedScanError ? 'url-input-error' : undefined}
         onChange={(e) => seturl1(e.target.value)}
         className="w-full rounded-lg border border-slate-500 bg-slate-900 px-3 py-2 text-sm leading-tight text-white shadow placeholder:text-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 sm:text-base"
       />
-      {scanError && (
+      {displayedScanError && (
         <p
           id="url-input-error"
           role="alert"
@@ -336,16 +407,20 @@ export default function UrlInputForm() {
               : 'border-red-300 bg-red-950/70 text-red-100'
           }`}
         >
-          {scanError}
+          {displayedScanError}
         </p>
       )}
       <button
         type="button"
-        disabled={!newScansEnabled || submitting || sessionStatus === 'loading' || sessionStatus === 'invalid' || sessionStatus === 'unavailable'}
-        className="mt-4 w-full rounded-lg bg-blue-600 py-2 font-semibold text-white shadow-md transition-colors hover:bg-blue-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 sm:py-3 disabled:cursor-wait disabled:opacity-60"
+        disabled={!newScansEnabled || submitting || cooldownSeconds > 0 || sessionStatus === 'loading' || sessionStatus === 'invalid' || sessionStatus === 'unavailable'}
+        className="mt-4 w-full rounded-lg bg-blue-600 py-2 font-semibold text-white shadow-md transition-colors hover:bg-blue-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 sm:py-3 disabled:cursor-not-allowed disabled:opacity-60"
         onClick={handleclick}
       >
-        {submitting ? 'Submitting...' : 'Get Info'}
+        {submitting
+          ? 'Submitting...'
+          : cooldownSeconds > 0
+            ? `Try again in ${formatRetryDuration(cooldownSeconds)}`
+            : 'Get Info'}
       </button>
       {sessionStatus === 'guest' && (
         <section

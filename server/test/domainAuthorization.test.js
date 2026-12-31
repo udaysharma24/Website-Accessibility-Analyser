@@ -5,6 +5,7 @@ import {
     createDomainRequest,
     getAuthenticatedCustomer,
     getScanPolicy,
+    listCustomerDomainRequests,
     reviewDomainRequest
 } from "../domainAuthorization.js";
 
@@ -82,8 +83,75 @@ test("resource-only grants cannot authorize top-level target scans", async () =>
             userId: "17",
             demoHosts
         }),
-        { code: "DOMAIN_NOT_APPROVED", status: 403 }
+        (error) => {
+            assert.equal(error.code, "DOMAIN_NOT_APPROVED");
+            assert.equal(error.status, 403);
+            assert.match(error.message, /supporting resource/i);
+            return true;
+        }
     );
+});
+
+test("approved request with missing or inactive grant returns DOMAIN_GRANT_INACTIVE", async () => {
+    const pool = {
+        async query(sql) {
+            if (sql.includes("FROM customer_domain_requests")) {
+                return { rows: [{ status: "approved", grant_id: null, revoked_at: null }] };
+            }
+            return { rows: [] };
+        }
+    };
+
+    await assert.rejects(
+        getScanPolicy(pool, {
+            targetUrl: "https://approved-missing.example.com/",
+            userId: "17",
+            demoHosts
+        }),
+        { code: "DOMAIN_GRANT_INACTIVE", status: 403 }
+    );
+});
+
+test("revoked request returns DOMAIN_GRANT_REVOKED distinctly from never-approved domains", async () => {
+    const pool = {
+        async query(sql) {
+            if (sql.includes("FROM customer_domain_requests")) {
+                return { rows: [{ status: "revoked", grant_id: "5", revoked_at: "2026-12-30T10:00:00Z" }] };
+            }
+            return { rows: [] };
+        }
+    };
+
+    await assert.rejects(
+        getScanPolicy(pool, {
+            targetUrl: "https://revoked.example.com/",
+            userId: "17",
+            demoHosts
+        }),
+        { code: "DOMAIN_GRANT_REVOKED", status: 403 }
+    );
+});
+
+test("listCustomerDomainRequests surfaces active grant status alongside request status", async () => {
+    let capturedSql = "";
+    const pool = {
+        async query(sql) {
+            capturedSql = sql;
+            return {
+                rows: [{
+                    id: "1",
+                    hostname: "site.example.com",
+                    requested_scope: "target",
+                    status: "approved",
+                    grant_active: true
+                }]
+            };
+        }
+    };
+    const rows = await listCustomerDomainRequests(pool, "17");
+    assert.match(capturedSql, /LEFT JOIN customer_domain_grants/);
+    assert.match(capturedSql, /grant_active/);
+    assert.equal(rows[0].grant_active, true);
 });
 
 test("Super Admin role does not bypass explicit domain grant authorization", async () => {

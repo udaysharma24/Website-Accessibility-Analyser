@@ -60,18 +60,28 @@ test("expired or substituted OAuth state is rejected", () => {
 });
 
 test("logout cookie clearing matches production and development session cookie attributes", () => {
-    assert.deepEqual(getSessionCookieClearOptions(true), {
+    assert.deepEqual(getSessionCookieClearOptions(true, {}), {
+        path: "/",
+        httpOnly: true,
+        secure: true,
+        sameSite: "lax"
+    });
+    assert.deepEqual(getSessionCookieClearOptions(true, { SESSION_COOKIE_SAMESITE: "none" }), {
         path: "/",
         httpOnly: true,
         secure: true,
         sameSite: "none"
     });
-    assert.deepEqual(getSessionCookieClearOptions(false), {
+    assert.deepEqual(getSessionCookieClearOptions(false, {}), {
         path: "/",
         httpOnly: true,
         secure: false,
         sameSite: "lax"
     });
+    assert.throws(
+        () => getSessionCookieClearOptions(true, { SESSION_COOKIE_SAMESITE: "invalid" }),
+        /SESSION_COOKIE_SAMESITE/
+    );
 });
 
 test("destroySession logs out Passport, destroys session, and propagates store failures", async () => {

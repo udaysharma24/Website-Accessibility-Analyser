@@ -3,7 +3,9 @@ import pkg from "axe-core";
 import {
     createBrowserRequestHandler,
     createScannerLaunchOptions,
+    isSafeRedirectHostname,
     resolvePublicDestination,
+    UrlSecurityError,
     validateScannerUrl
 } from "./urlSecurity.js";
 
@@ -116,6 +118,8 @@ export default async function accessibilityTest(website, {
 
     let browser;
     let scanError;
+    const blockedMainFrameRedirects = new Set();
+    const blockedResourceHosts = new Set();
     try {
         browser = await puppeteer.launch({
             ...launchOptions,
@@ -129,7 +133,25 @@ export default async function accessibilityTest(website, {
         await page.setRequestInterception(true);
         page.on("request", createBrowserRequestHandler({
             targetHosts,
-            resourceHosts
+            resourceHosts,
+            onBlocked({ url: blockedUrl, isMainFrameNavigation, code }) {
+                if (code !== "DOMAIN_NOT_APPROVED") {
+                    return;
+                }
+                try {
+                    const host = new URL(blockedUrl).hostname.toLowerCase().replace(/\.+$/, "");
+                    if (!isSafeRedirectHostname(host)) {
+                        return;
+                    }
+                    if (isMainFrameNavigation) {
+                        blockedMainFrameRedirects.add(host);
+                    } else if (blockedResourceHosts.size < 20) {
+                        blockedResourceHosts.add(host);
+                    }
+                } catch {
+                    // Ignore malformed blocked URLs.
+                }
+            }
         }));
         page.on("popup", (popup) => {
             popup.close().catch((error) => {
@@ -219,9 +241,38 @@ export default async function accessibilityTest(website, {
         }
 
         remainingTime();
+        if (blockedResourceHosts.size > 0) {
+            console.warn(
+                `Scanner blocked unauthorized subresource hosts for ${initialDestination.url.hostname}: ${[...blockedResourceHosts].join(", ")}`
+            );
+        }
         console.log(`Multi-page scan completed in ${(Date.now() - start) / 1000}s`);
         return allResults;
     } catch (error) {
+        if (!(error instanceof UrlSecurityError)) {
+            const errorMessage = String(error?.message || "");
+            if (blockedMainFrameRedirects.size > 0
+                && (/ERR_BLOCKED_BY_CLIENT/i.test(errorMessage)
+                    || /net::ERR_ABORTED/i.test(errorMessage))) {
+                const redirectHostname = [...blockedMainFrameRedirects][0];
+                const originalHostname = initialDestination.url.hostname.toLowerCase().replace(/\.+$/, "");
+                error = new UrlSecurityError(
+                    "REDIRECT_NOT_APPROVED",
+                    `This website redirected to ${redirectHostname}, which is not approved for scanning. Request domain approval for ${redirectHostname} before scanning.`,
+                    403,
+                    { redirectHostname, originalHostname }
+                );
+            } else if (blockedResourceHosts.size > 0
+                && /ERR_BLOCKED_BY_CLIENT/i.test(errorMessage)) {
+                const hosts = [...blockedResourceHosts];
+                error = new UrlSecurityError(
+                    "RESOURCE_HOSTS_RESTRICTED",
+                    `External supporting resources required to load this page were blocked because they are not approved for your account (${hosts.join(", ")}). Request supporting resource approval if needed.`,
+                    403,
+                    { blockedResourceHosts: hosts }
+                );
+            }
+        }
         scanError = error;
         console.error("Accessibility scan failed:", error);
         throw error;

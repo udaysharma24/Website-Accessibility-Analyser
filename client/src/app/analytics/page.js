@@ -9,7 +9,7 @@ import { Lightbulb, AlertTriangle, Sparkles, LogOutIcon } from "lucide-react";
 import { useRouter, useSearchParams } from 'next/navigation';
 import PrintReport from "@/components/PrintReport";
 import AdminDashboardLink from "@/components/AdminDashboardLink";
-import { API_URL, fetchJson, performLogout } from "@/lib/api";
+import { API_URL, fetchJson, formatRetryDuration, performLogout } from "@/lib/api";
 
 const poppins = Poppins({
   subsets: ['latin'],
@@ -316,10 +316,31 @@ function AnalyticsContent() {
           sessionStorage.removeItem("auditFixes");
         }
       } catch (error) {
-        console.error("Accessibility analytics flow failed:", error);
+        const expected = [
+          "DOMAIN_NOT_APPROVED",
+          "DOMAIN_GRANT_INACTIVE",
+          "DOMAIN_GRANT_REVOKED",
+          "REDIRECT_NOT_APPROVED",
+          "RESOURCE_HOSTS_RESTRICTED",
+          "SCAN_BUSY",
+          "DUPLICATE_AUDIT_IN_PROGRESS",
+          "RATE_LIMITED",
+          "ACCESSIBILITY_SCAN_TIMEOUT",
+          "ACCESSIBILITY_SCAN_FAILED"
+        ].includes(error?.code) || error?.status === 429;
+        if (!expected) {
+          console.error("Accessibility analytics flow failed:", error);
+        }
         setReportStatus("error");
         setAiStatus("idle");
-        setErrorMessage(error.message);
+        if (error?.status === 429 && error?.retryAfterSeconds) {
+          const baseMessage = error.code === "SCAN_BUSY"
+            ? "Another accessibility scan is currently running."
+            : (error.message || "Too many scan requests. Try again later.");
+          setErrorMessage(`${baseMessage} Please try again in ${formatRetryDuration(error.retryAfterSeconds)}.`);
+        } else {
+          setErrorMessage(error.message);
+        }
         if (error.status === 401) {
           setErrorAction({ href: "/login", label: "Sign in again" });
         }

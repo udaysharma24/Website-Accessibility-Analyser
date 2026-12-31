@@ -39,11 +39,14 @@ const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export class UrlSecurityError extends Error {
-    constructor(code, message, status = 400) {
+    constructor(code, message, status = 400, details = null) {
         super(message);
         this.name = "UrlSecurityError";
         this.code = code;
         this.status = status;
+        if (details && typeof details === "object") {
+            this.details = details;
+        }
     }
 }
 
@@ -200,6 +203,25 @@ export function normalizeHttpUrl(input) {
 
 function canonicalHostname(hostname) {
     return hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "");
+}
+
+export function isSafeRedirectHostname(hostname) {
+    if (typeof hostname !== "string") {
+        return false;
+    }
+    const normalized = canonicalHostname(hostname);
+    if (!normalized
+        || net.isIP(normalized)
+        || normalized.length > 253
+        || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(normalized)) {
+        return false;
+    }
+    try {
+        normalizeHttpUrl(`https://${normalized}/`);
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 export function parseApprovedHosts(value) {
@@ -442,7 +464,23 @@ export async function fetchPublicUrl(input, {
                 502
             );
         }
-        currentUrl = validateScannerUrl(redirectedUrl.href, approvedHosts);
+        try {
+            currentUrl = validateScannerUrl(redirectedUrl.href, approvedHosts);
+        } catch (error) {
+            if (error instanceof UrlSecurityError && error.code === "DOMAIN_NOT_APPROVED") {
+                const redirectHostname = canonicalHostname(redirectedUrl.hostname);
+                const originalHostname = canonicalHostname(destination.url.hostname);
+                if (isSafeRedirectHostname(redirectHostname)) {
+                    throw new UrlSecurityError(
+                        "REDIRECT_NOT_APPROVED",
+                        `This website redirected to ${redirectHostname}, which is not approved for scanning. Request domain approval for ${redirectHostname} before scanning.`,
+                        403,
+                        { redirectHostname, originalHostname }
+                    );
+                }
+            }
+            throw error;
+        }
         redirects += 1;
     }
 }
@@ -451,12 +489,19 @@ export function createBrowserRequestHandler({
     approvedHosts,
     targetHosts = approvedHosts,
     resourceHosts = approvedHosts,
-    maxRedirects = MAX_REDIRECTS
+    maxRedirects = MAX_REDIRECTS,
+    onBlocked = null
 } = {}) {
     return async (request) => {
         if (request.isInterceptResolutionHandled?.()) {
             return;
         }
+        const isNavigation = request.isNavigationRequest?.() === true;
+        const frame = isNavigation ? request.frame?.() : null;
+        const isMainFrameNavigation = isNavigation
+            && (!frame
+                || typeof frame.parentFrame !== "function"
+                || frame.parentFrame() === null);
         try {
             if (request.redirectChain().length > maxRedirects) {
                 throw new UrlSecurityError(
@@ -464,12 +509,6 @@ export function createBrowserRequestHandler({
                     "The website redirected too many times."
                 );
             }
-            const isNavigation = request.isNavigationRequest?.() === true;
-            const frame = isNavigation ? request.frame?.() : null;
-            const isMainFrameNavigation = isNavigation
-                && (!frame
-                    || typeof frame.parentFrame !== "function"
-                    || frame.parentFrame() === null);
             validateScannerUrl(
                 request.url(),
                 isMainFrameNavigation ? targetHosts : resourceHosts
@@ -477,7 +516,18 @@ export function createBrowserRequestHandler({
             if (!request.isInterceptResolutionHandled?.()) {
                 await request.continue();
             }
-        } catch {
+        } catch (error) {
+            if (typeof onBlocked === "function") {
+                try {
+                    onBlocked({
+                        url: request.url(),
+                        isMainFrameNavigation,
+                        code: error?.code || "REQUEST_BLOCKED"
+                    });
+                } catch {
+                    // Never allow diagnostics hooks to interfere with abort enforcement.
+                }
+            }
             if (!request.isInterceptResolutionHandled?.()) {
                 await request.abort("blockedbyclient").catch(() => {});
             }
