@@ -53,6 +53,35 @@ async function responseJson(response) {
   return data;
 }
 
+export const ACCOUNT_SESSION_STORAGE_KEYS = [
+  "auditurl",
+  "auditId",
+  "auditScore",
+  "auditCounts",
+  "auditTable",
+  "auditFixes",
+];
+
+export function clearAccountClientState() {
+  if (typeof window === "undefined") return;
+  try {
+    for (const key of ACCOUNT_SESSION_STORAGE_KEYS) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access failures in restricted browser contexts.
+  }
+}
+
+export async function performLogout() {
+  await fetchJson(`${API_URL}/logout`, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+  });
+  clearAccountClientState();
+}
+
 export async function getCsrfToken() {
   const response = await request(`${API_URL}/csrf-token`, {
     method: "GET",

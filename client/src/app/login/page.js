@@ -5,7 +5,7 @@ import Link from "next/link"
 import Image from "next/image"
 import { Poppins } from "next/font/google"
 import GoogleLoginButton from "@/components/GoogleLoginButton"
-import { API_URL, fetchJson } from "@/lib/api"
+import { API_URL, clearAccountClientState, fetchJson } from "@/lib/api"
 
 const poppins = Poppins({
   subsets: ["latin"],
@@ -58,6 +58,7 @@ function LoginContent() {
   const [password, setpassword] = useState("")
   const [loginError, setLoginError] = useState("")
   const [submitting, setSubmitting] = useState(false)
+  const [continuingAsGuest, setContinuingAsGuest] = useState(false)
   const oauthStatus = searchParams.get("oauth")
   const oauthMessage = oauthStatus === "link-required"
     ? "This email already belongs to an account. Sign in with your password, then use the Google linking control on the audit page."
@@ -93,9 +94,34 @@ function LoginContent() {
     }
   }
 
-  function guestdirect(e) {
+  async function guestdirect(e) {
     e.preventDefault()
-    router.push("/url_input")
+    if (continuingAsGuest || submitting) return
+    setContinuingAsGuest(true)
+    setLoginError("")
+    try {
+      await fetchJson(`${API_URL}/auth/guest`, {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+      })
+      clearAccountClientState()
+      router.push("/url_input")
+    } catch (error) {
+      const expected = [429, 500, 502, 503, 504].includes(error?.status)
+        || CSRF_FAILURE_CODES.has(error?.code)
+        || error?.code === "GUEST_SESSION_FAILED"
+      if (!expected) {
+        console.error("Guest session transition failed:", error)
+      }
+      setLoginError(
+        CSRF_FAILURE_CODES.has(error?.code)
+          ? "Your security session expired. Please refresh the page and try again."
+          : error?.message || "Could not start a guest session. Please try again."
+      )
+    } finally {
+      setContinuingAsGuest(false)
+    }
   }
 
   function handleregister() {
@@ -182,10 +208,11 @@ function LoginContent() {
 
         <button
           type="button"
-          className="mb-4 w-full rounded-lg border border-gray-400 bg-gray-200 py-2 text-sm text-gray-900 transition hover:bg-gray-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 md:w-3/4 sm:text-base"
+          disabled={continuingAsGuest || submitting}
+          className="mb-4 w-full rounded-lg border border-gray-400 bg-gray-200 py-2 text-sm text-gray-900 transition hover:bg-gray-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-wait disabled:opacity-60 md:w-3/4 sm:text-base"
           onClick={guestdirect}
         >
-          Continue as Guest
+          {continuingAsGuest ? "Starting guest session..." : "Continue as Guest"}
         </button>
 
         <button

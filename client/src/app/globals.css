@@ -7,13 +7,128 @@
 }
 @media print {
 
+  html,
   body {
-    background: white !important;
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    font-family: var(--font-geist-sans), "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif !important;
   }
 
   @page {
-    margin: 12mm;
-    size: auto;
+    size: A4 portrait;
+    margin: 16mm 13mm 15mm 13mm;
+    @top-left {
+      content: "INTELLIACCESS  |  Digital Accessibility Audit Report";
+      font-family: var(--font-geist-sans), "Inter", "Segoe UI", Arial, sans-serif;
+      font-size: 7.25pt;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: #475569;
+      border-bottom: 0.75pt solid #CBD5E1;
+      padding-bottom: 3.5pt;
+      margin-bottom: 5pt;
+      vertical-align: bottom;
+    }
+    @top-right {
+      content: "https://intelliaccess.vercel.app";
+      font-family: var(--font-geist-sans), "Inter", "Segoe UI", Arial, sans-serif;
+      font-size: 7pt;
+      color: #64748B;
+      border-bottom: 0.75pt solid #CBD5E1;
+      padding-bottom: 3.5pt;
+      margin-bottom: 5pt;
+      vertical-align: bottom;
+    }
+    @bottom-left {
+      content: "IntelliAccess  ·  Empowering Digital Accessibility";
+      font-family: var(--font-geist-sans), "Inter", "Segoe UI", Arial, sans-serif;
+      font-size: 7pt;
+      color: #64748B;
+      border-top: 0.75pt solid #CBD5E1;
+      padding-top: 3.5pt;
+      vertical-align: top;
+    }
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font-family: var(--font-geist-sans), "Inter", "Segoe UI", Arial, sans-serif;
+      font-size: 7.25pt;
+      font-weight: 600;
+      color: #334155;
+      border-top: 0.75pt solid #CBD5E1;
+      padding-top: 3.5pt;
+      vertical-align: top;
+    }
+  }
+
+  @page :first {
+    margin: 0;
+    @top-left { content: none; border: none; }
+    @top-right { content: none; border: none; }
+    @bottom-left { content: none; border: none; }
+    @bottom-right { content: none; border: none; }
+  }
+
+  .ia-print-root {
+    font-family: var(--font-geist-sans), "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #0F172A;
+    font-size: 8.75pt;
+    line-height: 1.42;
+  }
+
+  .ia-print-root h1,
+  .ia-print-root h2,
+  .ia-print-root h3,
+  .ia-print-root p,
+  .ia-print-root li,
+  .ia-print-root dt,
+  .ia-print-root dd,
+  .ia-print-root span {
+    font-family: var(--font-geist-sans), "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  .ia-print-mono,
+  .ia-print-root code,
+  .ia-print-root pre {
+    font-family: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  }
+
+  .ia-print-cover {
+    width: 210mm;
+    height: 296.5mm;
+    box-sizing: border-box;
+    break-after: page;
+    page-break-after: always;
+    overflow: hidden;
+  }
+
+  .ia-keep-with-next {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .ia-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .ia-page-break-before {
+    break-before: page;
+    page-break-before: always;
+  }
+
+  .ia-wrap-anywhere {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .ia-code-block {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .print-hidden {
@@ -22,6 +137,7 @@
 
   .print-break {
     page-break-before: always;
+    break-before: page;
   }
 
   .avoid-break {
@@ -31,6 +147,11 @@
 
   .print-shadow-none {
     box-shadow: none !important;
+  }
+
+  a {
+    color: #1557F5;
+    text-decoration: underline;
   }
 
 }

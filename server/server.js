@@ -36,7 +36,12 @@ import {
 } from "./accountService.js"
 import { authorizeAudit, getAuditOwnerId, getSessionIdentity } from "./auditAuthorization.js"
 import { authorizeSuperAdmin } from "./adminAuthorization.js"
-import { establishLoginSession } from "./sessionAuth.js"
+import {
+    destroySession,
+    establishLoginSession,
+    getSessionCookieClearOptions,
+    transitionToGuestSession
+} from "./sessionAuth.js"
 import {
     createDomainRequest,
     DomainAuthorizationError,
@@ -568,24 +573,36 @@ async function startserver() {
             });
         }
     })
-    app.post("/logout", (req, res)=>{
-        req.session.destroy((err)=>{
-            if(err)
-            {
-                console.error("Error destroying session: ", err)
-                return res.status(500).send("Logout Failed!")
-            }
-            else
-            {
-                res.clearCookie("connect.sid", {
-                    path: "/",
-                    secure: isProduction,
-                    sameSite: isProduction ? "none" : "lax"
-                });
-                res.status(204).end();
-            }
-        })
-    })
+    app.post("/logout", noStore, asyncRoute(async(req, res)=>{
+        try {
+            await destroySession(req);
+            res.clearCookie("connect.sid", getSessionCookieClearOptions(isProduction));
+            return res.status(204).end();
+        } catch (error) {
+            console.error("Error destroying session:", error);
+            return res.status(500).json({
+                code: "LOGOUT_FAILED",
+                message: "Sign-out could not be completed. Please try again."
+            });
+        }
+    }))
+    app.post("/auth/guest", noStore, rateLimits.csrf, asyncRoute(async(req, res) => {
+        try {
+            const result = await transitionToGuestSession(req);
+            return res.status(200).json({
+                authenticated: false,
+                authMethod: "guest",
+                isSuperAdmin: false,
+                transitioned: result.transitioned
+            });
+        } catch (error) {
+            console.error("Error transitioning to guest session:", error);
+            return res.status(500).json({
+                code: "GUEST_SESSION_FAILED",
+                message: "Could not start a guest session. Please try again."
+            });
+        }
+    }));
     app.get(
         "/analytics_back",
         methodNotAllowed("POST", "Start an accessibility scan with POST /analytics_back.")

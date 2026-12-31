@@ -3,8 +3,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import { CheckCircle2, LogOutIcon, ShieldCheck } from 'lucide-react';
 import { Poppins } from 'next/font/google';
-import { API_URL, fetchJson, getCsrfToken } from '@/lib/api';
+import { API_URL, fetchJson, getCsrfToken, performLogout } from '@/lib/api';
 import AdminDashboardLink from '@/components/AdminDashboardLink';
 import DomainApprovalRequests from '@/components/DomainApprovalRequests';
 
@@ -51,6 +52,8 @@ export default function UrlInputForm() {
   const [scanError, setScanError] = useState('');
   const [scanErrorSeverity, setScanErrorSeverity] = useState('warning');
   const [unauthorizedHostname, setUnauthorizedHostname] = useState('');
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
   const urlInputRef = useRef(null);
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -111,7 +114,10 @@ export default function UrlInputForm() {
   useEffect(() => {
     async function fetchSession() {
       try {
-        const response = await fetch(`${API_URL}/urlinput`, { credentials: 'include' });
+        const response = await fetch(`${API_URL}/urlinput`, {
+          credentials: 'include',
+          cache: 'no-store',
+        });
         if (!response.ok) {
           if (response.status === 401) {
             setSessionStatus('invalid');
@@ -209,14 +215,62 @@ export default function UrlInputForm() {
     }
   }
 
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setLogoutError('');
+    try {
+      await performLogout();
+      router.replace('/login');
+    } catch (error) {
+      const expected = [403, 429, 500, 502, 503, 504].includes(error?.status)
+        || ['CSRF_TOKEN_REQUIRED', 'CSRF_TOKEN_INVALID', 'ORIGIN_REJECTED', 'LOGOUT_FAILED'].includes(error?.code);
+      if (!expected) {
+        console.error('Logout request failed:', error);
+      }
+      setLogoutError(error?.message || 'Sign-out could not be completed. Please try again.');
+    } finally {
+      setLoggingOut(false);
+    }
+  }
+
   return (
     <div className={`w-full max-w-md rounded-2xl border border-white/15 bg-slate-950/85 p-6 text-white shadow-2xl backdrop-blur-xl sm:max-w-lg sm:p-8 md:max-w-2xl ${poppins.className}`}>
       <p className="mb-6 text-center text-2xl font-bold text-white sm:text-3xl">
-        Welcome! <span className="text-blue-300">{displayedUsername || (sessionStatus === 'guest' ? 'Guest' : 'User')}</span> 🙏😀
+        Welcome! <span className="text-blue-300">{displayedUsername || (sessionStatus === 'guest' ? 'Guest' : 'User')}</span>
       </p>
-      <div className="mb-4 flex justify-end">
-        <AdminDashboardLink />
+      <div className="mb-4 flex flex-wrap items-center justify-end gap-2">
+        {sessionStatus === 'authenticated' && (
+          <>
+            <AdminDashboardLink />
+            <button
+              type="button"
+              disabled={loggingOut}
+              onClick={handleLogout}
+              className="inline-flex items-center gap-2 rounded-lg border border-red-400/60 bg-red-950/40 px-3 py-2 text-sm font-semibold text-red-100 transition-colors hover:bg-red-900/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-300 disabled:cursor-wait disabled:opacity-60"
+            >
+              <LogOutIcon className="h-4 w-4" aria-hidden="true" />
+              {loggingOut ? 'Logging out...' : 'Logout'}
+            </button>
+          </>
+        )}
+        {sessionStatus === 'guest' && (
+          <button
+            type="button"
+            disabled={loggingOut}
+            onClick={handleLogout}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-500/70 bg-slate-900/70 px-3 py-2 text-sm font-semibold text-slate-100 transition-colors hover:bg-slate-800/80 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300 disabled:cursor-wait disabled:opacity-60"
+          >
+            <LogOutIcon className="h-4 w-4" aria-hidden="true" />
+            {loggingOut ? 'Leaving...' : 'Back to Login'}
+          </button>
+        )}
       </div>
+      {logoutError && (
+        <p role="alert" aria-live="assertive" className="mb-4 rounded-lg border border-red-300 bg-red-950/70 p-3 text-sm text-red-100">
+          {logoutError}
+        </p>
+      )}
       {sessionStatus === 'invalid' && (
         <p role="alert" className="mb-4 rounded border border-red-300 bg-red-950/70 p-3 text-red-100">
           Your sign-in session is no longer valid. Sign in again before creating an audit.
@@ -236,6 +290,24 @@ export default function UrlInputForm() {
         <p role="status" aria-live="polite" className="mb-4 rounded border border-amber-300 bg-amber-950/70 p-3 text-sm text-amber-100">
           New accessibility scans are disabled or the secure scanner is not ready. Only administrator-approved website domains can be scanned. Previously saved, authorized reports remain available.
         </p>
+      )}
+      {(sessionStatus === 'authenticated' || sessionStatus === 'guest') && (
+        <aside
+          aria-labelledby="authorized-scanning-heading"
+          className="mb-4 flex items-start gap-3 rounded-xl border border-blue-400/30 bg-blue-950/45 p-4"
+        >
+          <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-blue-300" aria-hidden="true" />
+          <div>
+            <h2 id="authorized-scanning-heading" className="text-sm font-semibold text-blue-100">
+              Authorized Website Scanning
+            </h2>
+            <p className="mt-1 text-sm text-slate-200">
+              {sessionStatus === 'authenticated'
+                ? 'Only websites approved for your account by Team IntelliAccess (or globally approved demo websites, where enabled) can be scanned. If your domain is not yet approved, please submit a domain approval request below.'
+                : 'Guest scanning is restricted to globally approved demonstration websites. Sign in to request domain approval from Team IntelliAccess for your own websites.'}
+            </p>
+          </div>
+        </aside>
       )}
       <label htmlFor="url-input" className="mb-2 block text-base text-slate-100 sm:text-lg">
         Please Enter Website URL:
@@ -333,15 +405,42 @@ export default function UrlInputForm() {
           >
             Sign In to Request Access
           </Link>
+          <div className="mt-5 rounded-lg border border-blue-400/30 bg-blue-950/40 p-3.5">
+            <h3 className="text-sm font-semibold text-blue-100">
+              Enjoy seamless sign-ins
+            </h3>
+            <p className="mt-1 text-sm text-slate-200">
+              Create an IntelliAccess account or sign in with Google for faster access and account-specific features.
+            </p>
+          </div>
         </section>
       )}
-      {sessionStatus === 'authenticated' && authMethod === 'password' && googleLinked && (
-        <p role="status" className="mt-6 border-t border-slate-600 pt-4 text-sm text-slate-100">
-          A Google account is linked to this account.
-        </p>
+      {sessionStatus === 'authenticated' && googleLinked && (
+        <div
+          role="status"
+          className="mt-6 flex items-start gap-3 rounded-xl border border-emerald-400/40 bg-emerald-950/50 p-4"
+        >
+          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-300" aria-hidden="true" />
+          <div>
+            <h2 className="text-sm font-semibold text-emerald-100">
+              Google account successfully linked
+            </h2>
+            <p className="mt-1 text-sm text-emerald-50/90">
+              You can sign in directly using Google or your existing email and password, if configured.
+            </p>
+          </div>
+        </div>
       )}
       {sessionStatus === 'authenticated' && authMethod === 'password' && !googleLinked && (
-        <form onSubmit={handleGoogleLink} className="mt-6 border-t border-slate-600 pt-4">
+        <form onSubmit={handleGoogleLink} className="mt-6 border-t border-slate-600 pt-5">
+          <div className="mb-4 rounded-xl border border-blue-400/30 bg-blue-950/45 p-4">
+            <h2 className="text-sm font-semibold text-blue-100">
+              Simplify your future sign-ins
+            </h2>
+            <p className="mt-1 text-sm text-slate-200">
+              Link your Google account once to enjoy faster, secure sign-ins using Google, while retaining the option to sign in with your email and password.
+            </p>
+          </div>
           <label htmlFor="link-google-password" className="mb-2 block text-sm font-medium text-slate-100">
             Link Google to this account
           </label>
